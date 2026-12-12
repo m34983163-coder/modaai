@@ -81,7 +81,7 @@ export default function QuizCard({ quiz, onRetry, onExplain, busy }: Props) {
         <QuizIcon size={18} />
         {quiz.title}
         <span className="tag">
-          {index + 1} / {total}
+          {index + 1} من {total}
         </span>
       </div>
       <p className="q-text">{question.question}</p>

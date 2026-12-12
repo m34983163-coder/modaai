@@ -84,13 +84,13 @@ export async function extractDocument(file: File): Promise<ExtractResult> {
   if (type === "application/pdf" || name.toLowerCase().endsWith(".pdf")) {
     const { text, pages } = await pdfToText(file);
     if (text.replace(/\s/g, "").length >= 120) {
-      return { doc: { kind: "text", name, text }, label: `${pages} صفحة` };
+      return { doc: { kind: "text", name, text }, label: `PDF · ${pages} صفحة` };
     }
     const images = await pdfToImages(file);
     if (images.length === 0) {
       throw new ExtractError("الـ PDF ده صور ومفيش فيه نص، ومقدرتش أحوله صور. جرب تصور الصفحات بموبايلك.");
     }
-    return { doc: { kind: "image", name, images, mime: "image/jpeg" }, label: `${images.length} صفحة مصورة` };
+    return { doc: { kind: "image", name, images, mime: "image/jpeg" }, label: `PDF مصور · ${images.length} صفحة` };
   }
 
   if (type.startsWith("image/")) {

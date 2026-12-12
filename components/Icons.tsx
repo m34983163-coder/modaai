@@ -90,6 +90,12 @@ export const WarnIcon = (p: IconProps) => (
   </Svg>
 );
 
+export const ChevronIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M6 9.5l6 6 6-6" />
+  </Svg>
+);
+
 export const PlusIcon = (p: IconProps) => (
   <Svg {...p}>
     <path d="M12 5v14M5 12h14" />

@@ -10,12 +10,12 @@ const cairo = Cairo({
 });
 
 export const metadata: Metadata = {
-  title: "مذاكِر — مساعدك في المذاكرة",
-  description: "ارفع مستندك واسألني عنه: شرح، امتحان، وجدول مذاكرة بالعربي.",
+  title: "مذاكِر — مساعد الثانوي والبكالوريا",
+  description: "مساعد دراسي ذكي لطلبة الثانوي العام والبكالوريا: اسأل أي سؤال علمي، أو ارفع مذكرتك وخلّيه يشرحلك ويمتحنك ويعملك جدول مذاكرة.",
 };
 
 export const viewport: Viewport = {
-  themeColor: "#0f766e",
+  themeColor: "#f6f7fb",
   width: "device-width",
   initialScale: 1,
   maximumScale: 1,

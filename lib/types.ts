@@ -7,6 +7,7 @@ export type ChatMessage = {
   quiz?: Quiz | null;
   plan?: StudyPlan | null;
   pending?: boolean;
+  streaming?: boolean;
   error?: boolean;
 };
 
@@ -43,9 +44,11 @@ export type AiTask = "chat" | "quiz" | "plan" | "summary";
 
 export type AiRequest = {
   task: AiTask;
-  doc: DocPayload;
+  doc: DocPayload | null;
   messages: { role: ChatRole; text: string }[];
   days?: number;
+  level?: string;
+  track?: string;
 };
 
 export type AiResponse = {

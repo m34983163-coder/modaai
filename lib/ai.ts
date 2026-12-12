@@ -20,6 +20,12 @@ function defaultModel(provider: Provider): string {
   return provider === "anthropic" ? "claude-sonnet-4-5" : "gemini-2.5-flash";
 }
 
+/** موديل أخف للدردشة العادية بس. لو مش متظبط، بنستخدم AI_MODEL زي الأول. */
+function chatModel(provider: Provider): string {
+  const fromEnv = (process.env.AI_MODEL_CHAT || "").trim();
+  return fromEnv || defaultModel(provider);
+}
+
 export class AiError extends Error {
   status: number;
   constructor(message: string, status = 500) {
@@ -43,21 +49,25 @@ function friendlyStatus(status: number, provider: Provider): string {
 
 type Turn = { role: "user" | "assistant"; text: string };
 
-function history(req: AiRequest): Turn[] {
-  const turns = req.messages
+function history(req: AiRequest, limit: number): Turn[] {
+  return req.messages
     .filter((m) => m.text && m.text.trim())
-    .slice(-12)
-    .map((m) => ({ role: m.role, text: m.text }));
-  return turns;
+    .slice(-limit)
+    .map((m) => ({ role: m.role, text: m.text.slice(0, 4000) }));
 }
 
-async function callAnthropic(req: AiRequest, key: string): Promise<string> {
-  const model = defaultModel("anthropic");
-  const turns = history(req);
+function maxTokens(req: AiRequest): number {
+  return req.task === "chat" ? 1400 : 2400;
+}
+
+/* ---------------- Anthropic ---------------- */
+
+function anthropicBody(req: AiRequest, model: string) {
+  const turns = history(req, req.task === "chat" ? 8 : 4);
   const messages: unknown[] = [];
   const doc = req.doc;
 
-  if (doc.kind === "image") {
+  if (doc && doc.kind === "image") {
     const mediaType = doc.mime || "image/jpeg";
     const blocks: unknown[] = doc.images.slice(0, 4).map((data) => ({
       type: "image",
@@ -71,27 +81,24 @@ async function callAnthropic(req: AiRequest, key: string): Promise<string> {
   for (const turn of turns) {
     messages.push({ role: turn.role, content: [{ type: "text", text: turn.text }] });
   }
-  if (req.task !== "chat") {
-    messages.push({ role: "user", content: [{ type: "text", text: userText(req) }] });
-  }
-  if (messages.length === 0) {
+  if (req.task !== "chat" || messages.length === 0) {
     messages.push({ role: "user", content: [{ type: "text", text: userText(req) }] });
   }
 
+  return {
+    model,
+    max_tokens: maxTokens(req),
+    temperature: 0.4,
+    system: systemPrompt(req),
+    messages,
+  };
+}
+
+async function callAnthropic(req: AiRequest, key: string): Promise<string> {
   const res = await fetch(`${ANTHROPIC_URL}/v1/messages`, {
     method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-api-key": key,
-      "anthropic-version": "2023-06-01",
-    },
-    body: JSON.stringify({
-      model,
-      max_tokens: req.task === "chat" ? 1400 : 2200,
-      temperature: 0.4,
-      system: systemPrompt(req),
-      messages,
-    }),
+    headers: { "content-type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01" },
+    body: JSON.stringify(anthropicBody(req, defaultModel("anthropic"))),
   });
 
   if (!res.ok) {
@@ -111,13 +118,41 @@ async function callAnthropic(req: AiRequest, key: string): Promise<string> {
   return text;
 }
 
-async function callGemini(req: AiRequest, key: string): Promise<string> {
-  const model = defaultModel("gemini");
-  const turns = history(req);
+async function* streamAnthropic(req: AiRequest, key: string): AsyncGenerator<string> {
+  const res = await fetch(`${ANTHROPIC_URL}/v1/messages`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01" },
+    body: JSON.stringify({ ...anthropicBody(req, chatModel("anthropic")), stream: true }),
+  });
+
+  if (!res.ok || !res.body) {
+    const detail = await res.text().catch(() => "");
+    console.error("[ai] anthropic stream error", res.status, detail.slice(0, 500));
+    throw new AiError(friendlyStatus(res.status, "anthropic"), res.status);
+  }
+
+  for await (const payload of ssePayloads(res.body)) {
+    let event: { type?: string; delta?: { type?: string; text?: string } };
+    try {
+      event = JSON.parse(payload);
+    } catch {
+      continue;
+    }
+    if (event.type === "content_block_delta" && event.delta?.type === "text_delta" && event.delta.text) {
+      yield event.delta.text;
+    }
+    if (event.type === "error") throw new AiError("خدمة الذكاء الاصطناعي رجّعت خطأ. جرب تاني.", 502);
+  }
+}
+
+/* ---------------- Gemini ---------------- */
+
+function geminiBody(req: AiRequest) {
+  const turns = history(req, req.task === "chat" ? 8 : 4);
   const contents: unknown[] = [];
   const doc = req.doc;
 
-  if (doc.kind === "image") {
+  if (doc && doc.kind === "image") {
     const mediaType = doc.mime || "image/jpeg";
     const parts: unknown[] = doc.images.slice(0, 4).map((data) => ({
       inlineData: { mimeType: mediaType, data },
@@ -134,15 +169,19 @@ async function callGemini(req: AiRequest, key: string): Promise<string> {
     contents.push({ role: "user", parts: [{ text: userText(req) }] });
   }
 
-  const res = await fetch(`${GEMINI_URL}/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: systemPrompt(req) }] },
-      contents,
-      generationConfig: { temperature: 0.4, maxOutputTokens: 2400 },
-    }),
-  });
+  return {
+    systemInstruction: { parts: [{ text: systemPrompt(req) }] },
+    contents,
+    generationConfig: { temperature: 0.4, maxOutputTokens: maxTokens(req) },
+  };
+}
+
+async function callGemini(req: AiRequest, key: string): Promise<string> {
+  const model = defaultModel("gemini");
+  const res = await fetch(
+    `${GEMINI_URL}/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`,
+    { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(geminiBody(req)) },
+  );
 
   if (!res.ok) {
     const detail = await res.text().catch(() => "");
@@ -159,6 +198,72 @@ async function callGemini(req: AiRequest, key: string): Promise<string> {
   if (!text) throw new AiError("الرد رجع فاضي. جرب تاني.", 502);
   return text;
 }
+
+async function* streamGemini(req: AiRequest, key: string): AsyncGenerator<string> {
+  const model = chatModel("gemini");
+  const res = await fetch(
+    `${GEMINI_URL}/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(key)}`,
+    { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(geminiBody(req)) },
+  );
+
+  if (!res.ok || !res.body) {
+    const detail = await res.text().catch(() => "");
+    console.error("[ai] gemini stream error", res.status, detail.slice(0, 500));
+    throw new AiError(friendlyStatus(res.status, "gemini"), res.status);
+  }
+
+  for await (const payload of ssePayloads(res.body)) {
+    let chunk: {
+      candidates?: { content?: { parts?: { text?: string }[] } }[];
+      promptFeedback?: { blockReason?: string };
+    };
+    try {
+      chunk = JSON.parse(payload);
+    } catch {
+      continue;
+    }
+    const parts = chunk?.candidates?.[0]?.content?.parts;
+    if (Array.isArray(parts)) {
+      for (const part of parts) if (part?.text) yield part.text;
+    }
+  }
+}
+
+/* ---------------- SSE reader ---------------- */
+
+async function* ssePayloads(body: ReadableStream<Uint8Array>): AsyncGenerator<string> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, "\n");
+      let index = buffer.indexOf("\n\n");
+      while (index !== -1) {
+        const raw = buffer.slice(0, index);
+        buffer = buffer.slice(index + 2);
+        const data = raw
+          .split("\n")
+          .filter((line) => line.startsWith("data:"))
+          .map((line) => line.slice(5).trim())
+          .join("");
+        if (data && data !== "[DONE]") yield data;
+        index = buffer.indexOf("\n\n");
+      }
+    }
+    const tail = buffer.trim();
+    if (tail.startsWith("data:")) {
+      const data = tail.slice(5).trim();
+      if (data && data !== "[DONE]") yield data;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+/* ---------------- JSON helpers ---------------- */
 
 function extractJson(raw: string): unknown {
   let text = raw.trim();
@@ -219,7 +324,9 @@ function toPlan(raw: unknown): StudyPlan | null {
   return { title: cleanText(obj.title, 120) || "جدول المذاكرة", days, tips };
 }
 
-export async function runAi(req: AiRequest): Promise<AiResponse> {
+/* ---------------- public API ---------------- */
+
+function requireKey() {
   const picked = pickProvider();
   if (!picked) {
     throw new AiError(
@@ -227,10 +334,11 @@ export async function runAi(req: AiRequest): Promise<AiResponse> {
       500,
     );
   }
-  if (req.doc.kind === "text" && req.doc.text.trim().length < 20) {
-    throw new AiError("مقدرتش أقرا نص من المستند ده. جرب صورة أوضح أو PDF فيه نص.", 422);
-  }
+  return picked;
+}
 
+export async function runAi(req: AiRequest): Promise<AiResponse> {
+  const picked = requireKey();
   const raw = picked.provider === "anthropic" ? await callAnthropic(req, picked.key) : await callGemini(req, picked.key);
 
   if (req.task === "quiz") {
@@ -246,4 +354,14 @@ export async function runAi(req: AiRequest): Promise<AiResponse> {
   }
 
   return { ok: true, text: raw, provider: picked.provider };
+}
+
+/** بترجّع الرد حتت حتت عشان الشات يبان سريع */
+export async function* streamAi(req: AiRequest): AsyncGenerator<string> {
+  const picked = requireKey();
+  if (picked.provider === "anthropic") {
+    yield* streamAnthropic(req, picked.key);
+  } else {
+    yield* streamGemini(req, picked.key);
+  }
 }
