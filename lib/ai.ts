@@ -56,8 +56,9 @@ function history(req: AiRequest, limit: number): Turn[] {
     .map((m) => ({ role: m.role, text: m.text.slice(0, 4000) }));
 }
 
+/** سقف طويل عشان الإجابة تطلع كاملة مش مقطوعة في النص */
 function maxTokens(req: AiRequest): number {
-  return req.task === "chat" ? 1400 : 2400;
+  return req.task === "chat" ? 8000 : 8000;
 }
 
 /* ---------------- Anthropic ---------------- */
