@@ -5,6 +5,13 @@ export const metadata: Metadata = {
   title: 'RekoAi — مساعدك الدراسي',
   description: 'مساعد دراسي بالذكاء الاصطناعي للثانوي والبكالوريا: شرح، امتحانات، وخطط مراجعة على منهج مرحلتك.',
   applicationName: 'RekoAi',
+  icons: {
+    icon: [
+      { url: '/icon.svg', type: 'image/svg+xml' },
+      { url: '/icon.png', sizes: '192x192', type: 'image/png' },
+    ],
+    apple: [{ url: '/apple-icon.png', sizes: '180x180', type: 'image/png' }],
+  },
 };
 
 export const viewport: Viewport = {

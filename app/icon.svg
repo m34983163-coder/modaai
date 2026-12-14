@@ -7,5 +7,19 @@
     </linearGradient>
   </defs>
   <rect width="64" height="64" rx="18" fill="url(#g)"/>
-  <path d="M22 48V16h13a11 11 0 010 22h-9l15 10" fill="none" stroke="#0a0a10" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="17" cy="22.5" r="7.2" fill="#1B1730"/>
+  <circle cx="47" cy="22.5" r="7.2" fill="#1B1730"/>
+  <circle cx="17" cy="22.5" r="3" fill="#B7AED4"/>
+  <circle cx="47" cy="22.5" r="3" fill="#B7AED4"/>
+  <ellipse cx="32" cy="36.5" rx="19" ry="16.2" fill="#F3EFFA"/>
+  <path d="M32 20.5h3.2l-1 8.4h-4.4z" fill="#1B1730"/>
+  <path d="M12.8 33.4c4.2-6.8 34.2-6.8 38.4 0-4.2 6.6-34.2 6.6-38.4 0z" fill="#1B1730"/>
+  <circle cx="23.4" cy="32.6" r="3.3" fill="#F3EFFA"/>
+  <circle cx="23.7" cy="32.9" r="1.7" fill="#1B1730"/>
+  <circle cx="40.6" cy="32.6" r="3.3" fill="#F3EFFA"/>
+  <circle cx="40.3" cy="32.9" r="1.7" fill="#1B1730"/>
+  <ellipse cx="32" cy="46" rx="9.2" ry="6.6" fill="#FFFFFF"/>
+  <path d="M32 43.1l3 3h-6z" fill="#1B1730"/>
+  <path d="M32 46.2v1.5" stroke="#1B1730" stroke-width="1.5" stroke-linecap="round"/>
+  <path d="M31.4 47.7c-.9 1-2.2 1-3 0M32.6 47.7c.9 1 2.2 1 3 0" stroke="#1B1730" stroke-width="1.3" stroke-linecap="round" fill="none"/>
 </svg>

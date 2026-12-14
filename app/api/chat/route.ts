@@ -9,6 +9,18 @@ export const maxDuration = 60;
 const MODES: Mode[] = ['chat', 'summary', 'quiz', 'plan'];
 
 export async function POST(req: Request) {
+  try {
+    return await handle(req);
+  } catch (err: any) {
+    const message = String(err?.message || err || 'unknown').slice(0, 240);
+    return new Response(JSON.stringify({ error: 'route', message }), {
+      status: 500,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+}
+
+async function handle(req: Request) {
   const jar = await cookies();
   if (!verifySession(jar.get(COOKIE_NAME)?.value)) {
     return new Response(JSON.stringify({ error: 'unauthorized' }), {
@@ -54,11 +66,16 @@ export async function POST(req: Request) {
     mode,
   });
 
+  // Give up a little before the platform's 60s limit so the user gets a real
+  // message instead of a dead stream.
+  const anySignal = (AbortSignal as any).any;
+  const signal = anySignal ? anySignal([req.signal, AbortSignal.timeout(52000)]) : AbortSignal.timeout(52000);
+
   const stream = streamAnswer({
     system,
     messages,
     maxTokens: mode === 'chat' ? 2400 : 3200,
-    signal: req.signal,
+    signal,
   });
 
   return new Response(stream, {

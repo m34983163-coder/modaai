@@ -242,9 +242,18 @@ export default function App() {
           router.refresh();
           return;
         }
-        if (!res.ok || !res.body) {
-          throw new Error('server error');
+        if (!res.ok) {
+          let detail = '';
+          try {
+            const raw = await res.text();
+            const parsed = JSON.parse(raw);
+            detail = parsed?.message || parsed?.error || raw.slice(0, 200);
+          } catch {
+            /* body was not json */
+          }
+          throw new Error(`السيرفر رجّع خطأ ${res.status}${detail ? ` — ${detail}` : ''}`);
         }
+        if (!res.body) throw new Error('السيرفر رجّع رد فاضي');
 
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
@@ -305,7 +314,9 @@ export default function App() {
                             ? `${m.content}\n\n_الرد اتوقف._`
                             : aborted
                               ? '_وقفت الرد._'
-                              : 'مش قادر أوصل للسيرفر. اتأكد من النت وجرّب تاني.',
+                              : err?.name === 'TypeError'
+                                ? 'الطلب مش وصل للسيرفر (شبكة أو حجب). اتأكد من النت وجرّب تاني.'
+                                : `مش قادر أكمل الرد: ${String(err?.message || err).slice(0, 220)}\n\n_لو المشكلة كررت، افتح /api/health وابعت صورة النتيجة._`,
                           error: !m.content,
                         }
                       : m,
