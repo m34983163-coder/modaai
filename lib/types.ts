@@ -6,6 +6,8 @@ export type Msg = {
   content: string;
   at: number;
   error?: boolean;
+  /** Downscaled JPEG data URLs attached to this message. */
+  images?: string[];
 };
 
 export type Doc = {

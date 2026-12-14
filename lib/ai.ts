@@ -31,6 +31,7 @@ type Discovery = {
 };
 
 let discoveryCache: Discovery | null = null;
+let discoveryPromise: Promise<Discovery> | null = null;
 const coolDown = new Map<string, number>();
 const noThinking = new Set<string>();
 
@@ -107,14 +108,18 @@ export async function discoverModels(force = false): Promise<Discovery> {
   const key = geminiKey();
   if (!key) return { at: Date.now(), models: [], error: 'no-key' };
   if (!force && discoveryCache && Date.now() - discoveryCache.at < CACHE_MS) return discoveryCache;
+  if (!force && discoveryPromise) return discoveryPromise;
   try {
-    discoveryCache = await listGeminiModels(key.value);
+    discoveryPromise = listGeminiModels(key.value);
+    discoveryCache = await discoveryPromise;
     return discoveryCache;
   } catch (err: any) {
     const error = String(err?.message || err).slice(0, 200);
     if (discoveryCache) return { ...discoveryCache, error };
     discoveryCache = { at: Date.now(), models: [], error };
     return discoveryCache;
+  } finally {
+    discoveryPromise = null;
   }
 }
 
@@ -128,7 +133,8 @@ export type Resolution = {
 };
 
 /** Order to try: the preferred model when it really exists, then the discovered fast ones. */
-export async function resolveModels(): Promise<Resolution> {
+export async function resolveModels(opts?: { speedFirst?: boolean }): Promise<Resolution> {
+  const speedFirst = !!opts?.speedFirst;
   const preferred = preferredModel();
   const g = geminiKey();
   const a = anthropicKey();
@@ -154,11 +160,17 @@ export async function resolveModels(): Promise<Resolution> {
     // A model that answered "busy" a moment ago is left out of the pool until
     // its cooldown ends, so later requests do not pay the retries again.
     const pool = usable.length ? usable : discovered;
+    // Ordinary chat goes to the lightest model first; long-form work keeps the
+    // configured preference at the front.
+    const ordered = speedFirst
+      ? [...pool.filter((m) => /lite/i.test(m)), ...pool.filter((m) => !/lite/i.test(m))]
+      : pool;
     const order: string[] = [];
-    if (preferredUsable && pool.includes(preferred!)) order.push(preferred!);
-    for (const m of pool) {
+    if (preferredUsable && !speedFirst && ordered.includes(preferred!)) order.push(preferred!);
+    for (const m of ordered) {
       if (!order.includes(m)) order.push(m);
     }
+    if (preferredUsable && !order.includes(preferred!)) order.push(preferred!);
 
     return {
       provider: 'gemini',
@@ -224,6 +236,14 @@ export function describeError(status: number, body: string): string {
   return `الموديل رفض الطلب (كود ${status}).`;
 }
 
+export function parseDataUrl(value: string): { mime: string; data: string } | null {
+  const match = /^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i.exec((value || '').trim());
+  if (!match) return null;
+  const data = match[2].replace(/\s+/g, '');
+  if (!data || data.length > 1_400_000) return null;
+  return { mime: match[1].toLowerCase(), data };
+}
+
 function line(obj: Record<string, unknown>): Uint8Array {
   return enc.encode(`${JSON.stringify(obj)}\n`);
 }
@@ -265,10 +285,16 @@ async function geminiCall(opts: {
   stream: boolean;
   signal?: AbortSignal;
 }) {
-  const contents = opts.messages.map((m) => ({
-    role: m.role === 'assistant' ? 'model' : 'user',
-    parts: [{ text: m.content }],
-  }));
+  const contents = opts.messages.map((m) => {
+    const parts: any[] = [];
+    if (m.content && m.content.trim()) parts.push({ text: m.content });
+    for (const img of m.images || []) {
+      const parsed = parseDataUrl(img);
+      if (parsed) parts.push({ inlineData: { mimeType: parsed.mime, data: parsed.data } });
+    }
+    if (!parts.length) parts.push({ text: ' ' });
+    return { role: m.role === 'assistant' ? 'model' : 'user', parts };
+  });
 
   const generationConfig: Record<string, unknown> = {
     temperature: 0.6,
@@ -418,7 +444,18 @@ async function* anthropicDeltas(opts: {
         temperature: 0.6,
         system: opts.system,
         stream: true,
-        messages: opts.messages.map((m) => ({ role: m.role, content: m.content })),
+        messages: opts.messages.map((m) => {
+          if (!m.images || !m.images.length) return { role: m.role, content: m.content || ' ' };
+          const content: any[] = [];
+          for (const img of m.images) {
+            const parsed = parseDataUrl(img);
+            if (parsed) {
+              content.push({ type: 'image', source: { type: 'base64', media_type: parsed.mime, data: parsed.data } });
+            }
+          }
+          content.push({ type: 'text', text: m.content || 'اشرح الصورة دي.' });
+          return { role: m.role, content };
+        }),
       }),
       signal: opts.signal,
     });
@@ -466,6 +503,7 @@ export function streamAnswer(opts: {
   messages: ChatMsg[];
   maxTokens?: number;
   signal?: AbortSignal;
+  speedFirst?: boolean;
 }): ReadableStream<Uint8Array> {
   const maxTokens = opts.maxTokens || 2600;
 
@@ -487,7 +525,7 @@ export function streamAnswer(opts: {
           return;
         }
 
-        const resolved = await resolveModels();
+        const resolved = await resolveModels({ speedFirst: opts.speedFirst });
         if (!resolved.provider) {
           send({ e: 'مفيش مفتاح للموديل على السيرفر. ضيف GEMINI_API_KEY في إعدادات Vercel (Settings ← Environment Variables) واعمل Redeploy.' });
           send({ d: 1 });

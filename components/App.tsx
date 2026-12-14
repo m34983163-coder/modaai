@@ -25,6 +25,35 @@ import {
 } from './icons';
 
 const CONVOS_KEY = 'rekoai.convos.v1';
+const MAX_IMAGES = 4;
+const MAX_EDGE = 1600;
+const TARGET_CHARS = 700_000;
+
+type PendingImage = { id: string; name: string; dataUrl: string; kb: number };
+
+async function prepareImage(file: File): Promise<string> {
+  const bitmap = await createImageBitmap(file);
+  const longEdge = Math.max(bitmap.width, bitmap.height) || 1;
+  const scale = Math.min(1, MAX_EDGE / longEdge);
+  const width = Math.max(1, Math.round(bitmap.width * scale));
+  const height = Math.max(1, Math.round(bitmap.height * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('canvas');
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(bitmap, 0, 0, width, height);
+  if (typeof (bitmap as any).close === 'function') (bitmap as any).close();
+
+  let quality = 0.86;
+  let dataUrl = canvas.toDataURL('image/jpeg', quality);
+  while (dataUrl.length > TARGET_CHARS && quality > 0.45) {
+    quality -= 0.1;
+    dataUrl = canvas.toDataURL('image/jpeg', quality);
+  }
+  return dataUrl;
+}
 const PREFS_KEY = 'rekoai.prefs.v1';
 
 const uid = () => Math.random().toString(36).slice(2, 9) + Date.now().toString(36).slice(-4);
@@ -92,6 +121,7 @@ export default function App() {
   const [drawer, setDrawer] = useState(false);
   const [sheet, setSheet] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [pending, setPending] = useState<PendingImage[]>([]);
   const [notice, setNotice] = useState('');
   const [renaming, setRenaming] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
@@ -146,7 +176,11 @@ export default function App() {
     if (saveTimer.current) clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(() => {
       try {
-        localStorage.setItem(CONVOS_KEY, JSON.stringify(convos.slice(0, 60)));
+        const trimmed = convos.slice(0, 60).map((c) => ({
+          ...c,
+          messages: c.messages.map((m, i) => (m.images && i < c.messages.length - 6 ? { ...m, images: undefined } : m)),
+        }));
+        localStorage.setItem(CONVOS_KEY, JSON.stringify(trimmed));
         localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
       } catch {
         setNotice('مساحة التخزين على الجهاز اتملت. امسح محادثة قديمة.');
@@ -199,8 +233,14 @@ export default function App() {
   }, []);
 
   const runTurn = useCallback(
-    async (conv: Conversation, userText: string, mode: Mode) => {
-      const userMsg: Msg = { id: uid(), role: 'user', content: userText, at: Date.now() };
+    async (conv: Conversation, userText: string, mode: Mode, images: string[] = []) => {
+      const userMsg: Msg = {
+        id: uid(),
+        role: 'user',
+        content: userText,
+        at: Date.now(),
+        images: images.length ? images : undefined,
+      };
       const botId = uid();
       const botMsg: Msg = { id: botId, role: 'assistant', content: '', at: Date.now() };
 
@@ -221,7 +261,11 @@ export default function App() {
       const controller = new AbortController();
       abortRef.current = controller;
 
-      const history = [...conv.messages, userMsg].map((m) => ({ role: m.role, content: m.content }));
+      const history = [...conv.messages, userMsg].map((m) => ({
+        role: m.role,
+        content: m.content,
+        images: m.images,
+      }));
 
       try {
         const res = await fetch('/api/chat', {
@@ -337,12 +381,14 @@ export default function App() {
   const send = useCallback(
     (text: string, mode: Mode = 'chat') => {
       const value = text.trim();
-      if (!value || streaming) return;
+      const images = pending.map((p) => p.dataUrl);
+      if ((!value && !images.length) || streaming) return;
       const conv = ensureActive();
       setDraft('');
-      void runTurn(conv, value, mode);
+      setPending([]);
+      void runTurn(conv, value || 'اشرحلي اللي في الصورة دي.', mode, images);
     },
-    [ensureActive, runTurn, streaming],
+    [ensureActive, pending, runTurn, streaming],
   );
 
   const regenerate = useCallback(() => {
@@ -353,7 +399,7 @@ export default function App() {
     if (!lastUser || lastUser.role !== 'user') return;
     const trimmed: Conversation = { ...active, messages: msgs.slice(0, -1) };
     patchConv(active.id, { messages: msgs.slice(0, -1) });
-    void runTurn(trimmed, lastUser.content, 'chat');
+    void runTurn(trimmed, lastUser.content, 'chat', lastUser.images || []);
   }, [active, patchConv, runTurn, streaming]);
 
   const newChat = useCallback(() => {
@@ -428,6 +474,44 @@ export default function App() {
       }
     },
     [ensureActive, streaming, uploading],
+  );
+
+  const handleFiles = useCallback(
+    async (files: File[]) => {
+      if (streaming) return;
+      setNotice('');
+      const images = files.filter((f) => f.type.startsWith('image/'));
+      const docs = files.filter((f) => !f.type.startsWith('image/'));
+
+      if (images.length) {
+        const room = Math.max(0, MAX_IMAGES - pending.length);
+        if (!room) {
+          setNotice(`أقصى عدد صور في الرسالة ${MAX_IMAGES}. ابعت الرسالة الأول وبعدين ارفع تاني.`);
+        } else {
+          if (images.length > room) setNotice(`هنستخدم أول ${room} صور بس.`);
+          const added: PendingImage[] = [];
+          for (const file of images.slice(0, room)) {
+            try {
+              const dataUrl = await prepareImage(file);
+              added.push({
+                id: uid(),
+                name: file.name || 'صورة',
+                dataUrl,
+                kb: Math.round((dataUrl.length * 0.75) / 1024),
+              });
+            } catch {
+              setNotice('مش قادر أقرأ الصورة دي. لو من الآيفون وحفظتها HEIC، حوّلها JPG من الاستوديو أو صوّرها تاني بالكاميرا.');
+            }
+          }
+          if (added.length) setPending((prev) => [...prev, ...added]);
+        }
+      }
+
+      if (docs.length) {
+        void upload(docs[0]);
+      }
+    },
+    [pending.length, streaming, upload],
   );
 
   const copy = useCallback(async (text: string, id: string) => {
@@ -610,7 +694,16 @@ export default function App() {
               {messages.map((msg, index) =>
                 msg.role === 'user' ? (
                   <div key={msg.id} className="row user-row">
-                    <div className="bubble user-bubble">{msg.content}</div>
+                    <div className="bubble user-bubble">
+                      {msg.images && msg.images.length ? (
+                        <div className={`bubble-thumbs ${msg.images.length > 1 ? 'multi' : ''}`}>
+                          {msg.images.map((src, i) => (
+                            <img key={`${msg.id}-${i}`} src={src} alt="" />
+                          ))}
+                        </div>
+                      ) : null}
+                      {msg.content ? <span className="bubble-text">{msg.content}</span> : null}
+                    </div>
                   </div>
                 ) : (
                   <div key={msg.id} className="row bot-row">
@@ -682,6 +775,24 @@ export default function App() {
             </div>
           ) : null}
 
+          {pending.length ? (
+            <div className="pending-row">
+              {pending.map((item) => (
+                <div className="pending-thumb" key={item.id}>
+                  <img src={item.dataUrl} alt={item.name} />
+                  <button
+                    type="button"
+                    className="pending-x"
+                    aria-label="شيل الصورة"
+                    onClick={() => setPending((prev) => prev.filter((x) => x.id !== item.id))}
+                  >
+                    <XIcon width={12} height={12} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          ) : null}
+
           <div className="chips">
             {chips.map((chip) => (
               <button
@@ -705,11 +816,13 @@ export default function App() {
             <input
               ref={fileRef}
               type="file"
-              accept=".pdf,.docx,.txt,.md,.csv,.json"
+              accept="image/*,.pdf,.docx,.txt,.md,.csv,.json"
+              multiple
               hidden
               onChange={(e) => {
-                const file = e.target.files?.[0];
-                if (file) void upload(file);
+                const files = Array.from(e.target.files || []);
+                if (files.length) void handleFiles(files);
+                e.target.value = '';
               }}
             />
             <button
@@ -725,7 +838,7 @@ export default function App() {
             <textarea
               className="composer-input"
               value={draft}
-              placeholder={uploading ? 'بيقرأ الملف…' : 'اكتب سؤالك…'}
+              placeholder={uploading ? 'بيقرأ الملف…' : 'اكتب سؤالك… أو ارفع صورة من كتابك'}
               rows={1}
               onChange={(e) => {
                 setDraft(e.target.value);
@@ -746,7 +859,12 @@ export default function App() {
                 <StopIcon />
               </button>
             ) : (
-              <button type="submit" className="send" disabled={!draft.trim()} aria-label="إرسال">
+              <button
+                type="submit"
+                className="send"
+                disabled={!draft.trim() && !pending.length}
+                aria-label="إرسال"
+              >
                 <SendIcon />
               </button>
             )}

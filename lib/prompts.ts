@@ -1,6 +1,6 @@
 import { getLevel, getTrack } from './curriculum';
 
-export type ChatMsg = { role: 'user' | 'assistant'; content: string };
+export type ChatMsg = { role: 'user' | 'assistant'; content: string; images?: string[] };
 export type Mode = 'chat' | 'summary' | 'quiz' | 'plan';
 
 const BASE = `انت «RekoAi»، مساعد دراسي مصري للطلبة في الثانوي والبكالوريا.
@@ -78,12 +78,24 @@ export function buildSystemPrompt(opts: {
   return parts.join('\n\n');
 }
 
-export function trimHistory(messages: ChatMsg[], maxTurns = 8): ChatMsg[] {
+export function trimHistory(messages: ChatMsg[], maxTurns = 6): ChatMsg[] {
   const cleaned = messages
-    .filter((m) => m && typeof m.content === 'string' && m.content.trim().length > 0)
+    .filter((m) => m && typeof m.content === 'string' && (m.content.trim().length > 0 || (m.images && m.images.length)))
     .map((m) => ({
       role: m.role,
-      content: m.content.length > 4000 ? `${m.content.slice(0, 3800)}\n...` : m.content,
+      content: m.content.length > 2500 ? `${m.content.slice(0, 2300)}\n...` : m.content,
+      images: m.images && m.images.length ? m.images : undefined,
     }));
-  return cleaned.slice(-maxTurns);
+
+  const sliced = cleaned.slice(-maxTurns);
+
+  // Images are heavy: only the two most recent user turns keep them.
+  let kept = 0;
+  for (let i = sliced.length - 1; i >= 0; i -= 1) {
+    if (sliced[i].role === 'user' && sliced[i].images) {
+      kept += 1;
+      if (kept > 2) delete sliced[i].images;
+    }
+  }
+  return sliced;
 }

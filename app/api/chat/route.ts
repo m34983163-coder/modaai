@@ -1,7 +1,7 @@
 import { cookies } from 'next/headers';
 import { COOKIE_NAME, verifySession } from '@/lib/auth';
 import { buildSystemPrompt, sliceDoc, trimHistory, type ChatMsg, type Mode } from '@/lib/prompts';
-import { streamAnswer } from '@/lib/ai';
+import { parseDataUrl, streamAnswer } from '@/lib/ai';
 
 export const runtime = 'nodejs';
 export const maxDuration = 60;
@@ -42,10 +42,34 @@ async function handle(req: Request) {
   const rawMessages: ChatMsg[] = Array.isArray(payload?.messages)
     ? payload.messages
         .filter((m: any) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
-        .map((m: any) => ({ role: m.role, content: m.content }))
+        .map((m: any) => ({
+          role: m.role,
+          content: m.content,
+          images: Array.isArray(m.images) ? m.images.filter((x: any) => typeof x === 'string') : undefined,
+        }))
     : [];
 
-  const messages = trimHistory(rawMessages, 8);
+  // Photos are downscaled in the browser; this is the server-side guard on
+  // count and total size so a request can never exceed the platform limit.
+  let imageBudget = 3_200_000;
+  const messages: ChatMsg[] = trimHistory(rawMessages, 6).map((m) => {
+    if (!m.images || !m.images.length) return m;
+    const kept: string[] = [];
+    for (const img of m.images.slice(0, 4)) {
+      const parsed = parseDataUrl(img);
+      if (!parsed || parsed.data.length > imageBudget) continue;
+      imageBudget -= parsed.data.length;
+      kept.push(img);
+    }
+    return { ...m, images: kept.length ? kept : undefined };
+  });
+
+  if (!messages.length) {
+    return new Response(JSON.stringify({ error: 'no messages' }), {
+      status: 400,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
   if (!messages.length) {
     return new Response(JSON.stringify({ error: 'no messages' }), {
       status: 400,
@@ -56,7 +80,7 @@ async function handle(req: Request) {
   const mode: Mode = MODES.includes(payload?.mode) ? payload.mode : 'chat';
   const docName = typeof payload?.docName === 'string' && payload.docName ? payload.docName.slice(0, 120) : null;
   const docRaw = typeof payload?.docText === 'string' ? payload.docText : '';
-  const docText = docRaw ? sliceDoc(docRaw, mode === 'chat' ? 14000 : 26000) : null;
+  const docText = docRaw ? sliceDoc(docRaw, mode === 'chat' ? 9000 : 24000) : null;
 
   const system = buildSystemPrompt({
     levelId: payload?.levelId,
@@ -74,8 +98,9 @@ async function handle(req: Request) {
   const stream = streamAnswer({
     system,
     messages,
-    maxTokens: mode === 'chat' ? 2400 : 3200,
+    maxTokens: mode === 'chat' ? 2000 : 3200,
     signal,
+    speedFirst: mode === 'chat',
   });
 
   return new Response(stream, {
