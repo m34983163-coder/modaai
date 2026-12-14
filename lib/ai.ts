@@ -18,9 +18,21 @@ const GEMINI_KEYS = [
 ];
 
 const ANTHROPIC_KEYS = ['ANTHROPIC_API_KEY', 'CLAUDE_API_KEY'];
+const ANTHROPIC_FALLBACKS = ['claude-3-5-haiku-latest', 'claude-3-5-sonnet-latest'];
 
-const GEMINI_DEFAULT_MODELS = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash'];
-const ANTHROPIC_DEFAULT_MODELS = ['claude-3-5-haiku-latest', 'claude-3-5-sonnet-latest'];
+const GEMINI_BASE = (process.env.GEMINI_BASE_URL || 'https://generativelanguage.googleapis.com').replace(/\/$/, '');
+const CACHE_MS = 30 * 60 * 1000;
+const COOLDOWN_MS = 3 * 60 * 1000;
+
+type Discovery = {
+  at: number;
+  models: string[];
+  error: string | null;
+};
+
+let discoveryCache: Discovery | null = null;
+const coolDown = new Map<string, number>();
+const noThinking = new Set<string>();
 
 function findKey(names: string[]): { name: string; value: string } | null {
   for (const name of names) {
@@ -38,39 +50,152 @@ export function anthropicKey() {
   return findKey(ANTHROPIC_KEYS);
 }
 
-/** Ordered list of models to try: the configured one first, then safe defaults. */
-export function modelCandidates(): { provider: Provider; models: string[] } | null {
+export function preferredModel(): string | null {
   const raw = (process.env.AI_MODEL || process.env.GEMINI_MODEL || process.env.MODEL_NAME || '').trim();
+  return raw || null;
+}
+
+/** Newer versions first, then the fast tiers, then everything else. */
+function scoreModel(name: string): number {
+  let score = 0;
+  const version = /gemini-(\d+(?:\.\d+)?)/i.exec(name);
+  if (version) score += parseFloat(version[1]) * 100;
+  if (/flash-lite/i.test(name)) score += 40;
+  else if (/flash/i.test(name)) score += 30;
+  else if (/pro/i.test(name)) score += 10;
+  if (/latest$/i.test(name)) score += 4;
+  if (/preview|exp\b|experimental/i.test(name)) score -= 6;
+  if (/thinking/i.test(name)) score -= 60;
+  return score;
+}
+
+function usableModelName(name: string): boolean {
+  const n = name.toLowerCase();
+  if (!n.startsWith('gemini')) return false;
+  return !/(embedding|embed|aqa|imagen|veo|image|tts|audio|native-audio|learnlm|gemma|robotics|computer-use|thinking)/.test(
+    n,
+  );
+}
+
+async function listGeminiModels(key: string): Promise<Discovery> {
+  const res = await fetch(
+    `${GEMINI_BASE}/v1beta/models?pageSize=200&key=${encodeURIComponent(key)}`,
+    { cache: 'no-store' },
+  );
+  const body = await res.text();
+  if (!res.ok) {
+    throw new Error(describeError(res.status, body));
+  }
+  let data: any = {};
+  try {
+    data = JSON.parse(body);
+  } catch {
+    throw new Error('مش قادر أقرأ قائمة الموديلات من جوجل.');
+  }
+  const items: any[] = Array.isArray(data?.models) ? data.models : [];
+  const models = items
+    .filter((m) => Array.isArray(m?.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+    .map((m) => String(m?.name || '').replace(/^models\//, ''))
+    .filter((name) => name && usableModelName(name))
+    .sort((a, b) => scoreModel(b) - scoreModel(a));
+
+  return { at: Date.now(), models, error: null };
+}
+
+/** Discovers the models this key can actually use, cached per server instance. */
+export async function discoverModels(force = false): Promise<Discovery> {
+  const key = geminiKey();
+  if (!key) return { at: Date.now(), models: [], error: 'no-key' };
+  if (!force && discoveryCache && Date.now() - discoveryCache.at < CACHE_MS) return discoveryCache;
+  try {
+    discoveryCache = await listGeminiModels(key.value);
+    return discoveryCache;
+  } catch (err: any) {
+    const error = String(err?.message || err).slice(0, 200);
+    if (discoveryCache) return { ...discoveryCache, error };
+    discoveryCache = { at: Date.now(), models: [], error };
+    return discoveryCache;
+  }
+}
+
+export type Resolution = {
+  provider: Provider | null;
+  models: string[];
+  discovered: string[];
+  preferred: string | null;
+  preferredUsable: boolean;
+  error: string | null;
+};
+
+/** Order to try: the preferred model when it really exists, then the discovered fast ones. */
+export async function resolveModels(): Promise<Resolution> {
+  const preferred = preferredModel();
   const g = geminiKey();
   const a = anthropicKey();
-  const looksClaude = /claude/i.test(raw);
-  const looksGemini = /gemini/i.test(raw);
 
-  if (looksClaude && a) {
-    return { provider: 'anthropic', models: [raw, ...ANTHROPIC_DEFAULT_MODELS.filter((m) => m !== raw)] };
+  if (g) {
+    const found = await discoverModels();
+    const now = Date.now();
+    const usable = found.models.filter((m) => (coolDown.get(m) || 0) < now);
+    const discovered = found.models;
+
+    if (!discovered.length) {
+      return {
+        provider: 'gemini',
+        models: preferred ? [preferred] : [],
+        discovered,
+        preferred,
+        preferredUsable: !!preferred,
+        error: found.error || 'مش لاقي أي موديل شغال على المفتاح ده.',
+      };
+    }
+
+    const preferredUsable = !!preferred && discovered.includes(preferred);
+    // A model that answered "busy" a moment ago is left out of the pool until
+    // its cooldown ends, so later requests do not pay the retries again.
+    const pool = usable.length ? usable : discovered;
+    const order: string[] = [];
+    if (preferredUsable && pool.includes(preferred!)) order.push(preferred!);
+    for (const m of pool) {
+      if (!order.includes(m)) order.push(m);
+    }
+
+    return {
+      provider: 'gemini',
+      models: order,
+      discovered,
+      preferred,
+      preferredUsable,
+      error: found.error,
+    };
   }
-  if (looksGemini && g) {
-    return { provider: 'gemini', models: [raw, ...GEMINI_DEFAULT_MODELS.filter((m) => m !== raw)] };
+
+  if (a) {
+    const order = preferred && /claude/i.test(preferred) ? [preferred, ...ANTHROPIC_FALLBACKS] : ANTHROPIC_FALLBACKS;
+    return {
+      provider: 'anthropic',
+      models: Array.from(new Set(order)),
+      discovered: [],
+      preferred,
+      preferredUsable: !!preferred && /claude/i.test(preferred),
+      error: null,
+    };
   }
-  // A model name that matches no key we hold would fail every request, so fall
-  // back to the provider we do have a key for.
-  if (g) return { provider: 'gemini', models: GEMINI_DEFAULT_MODELS };
-  if (a) return { provider: 'anthropic', models: ANTHROPIC_DEFAULT_MODELS };
-  return null;
+
+  return { provider: null, models: [], discovered: [], preferred, preferredUsable: false, error: 'no-key' };
 }
 
 export function configSummary() {
   const g = geminiKey();
   const a = anthropicKey();
+  const preferred = preferredModel();
   return {
     geminiKeyVar: g ? g.name : null,
     geminiKeyLength: g ? g.value.length : 0,
     anthropicKeyVar: a ? a.name : null,
     anthropicKeyLength: a ? a.value.length : 0,
     aiModelVar: process.env.AI_MODEL ? 'AI_MODEL' : process.env.GEMINI_MODEL ? 'GEMINI_MODEL' : null,
-    aiModelValue: (process.env.AI_MODEL || process.env.GEMINI_MODEL || '').trim() || null,
-    provider: modelCandidates()?.provider ?? null,
-    models: modelCandidates()?.models ?? [],
+    aiModelValue: preferred,
     node: process.version,
   };
 }
@@ -81,16 +206,19 @@ export function describeError(status: number, body: string): string {
   if (status === 401 || status === 403 || text.includes('api key not valid') || text.includes('api_key_invalid')) {
     return 'مفتاح الموديل مرفوض. اتأكد من قيمة GEMINI_API_KEY في إعدادات Vercel.';
   }
-  if (status === 429 || text.includes('quota') || text.includes('rate limit')) {
+  if (status === 429 || text.includes('quota') || text.includes('rate limit') || text.includes('resource_exhausted')) {
     return 'الحصة المجانية للموديل خلصت أو فيه ضغط على المفتاح. استنى شوية أو غيّر المفتاح.';
   }
-  if (status === 404 || text.includes('is not found') || text.includes('not supported for')) {
-    return 'اسم الموديل مش موجود في الحساب ده. امسح AI_MODEL من إعدادات Vercel أو خليه gemini-2.5-flash.';
+  if (status === 503 || text.includes('high demand') || text.includes('overloaded') || text.includes('unavailable')) {
+    return 'موديلات جوجل مشغولة دلوقتي (ضغط عالي). جرّب تاني بعد شوية.';
+  }
+  if (status === 404 || text.includes('is not found') || text.includes('not supported for') || text.includes('no longer available')) {
+    return 'الموديل ده مش متاح للمفتاح بتاعك. النسخة دي بتختار موديل متاح لوحدها، جرّب تحدّث الصفحة.';
   }
   if (status === 400 && (text.includes('model') || text.includes('thinking'))) {
-    return 'الموديل رفض الطلب. جرّب تحط AI_MODEL = gemini-2.5-flash.';
+    return 'الموديل رفض الطلب. جرّب تاني، ولو كررت امسح AI_MODEL من إعدادات Vercel.';
   }
-  if (status === 503 || status === 500) {
+  if (status >= 500) {
     return 'خدمة الموديل واقعة دلوقتي. جرّب تاني بعد دقيقة.';
   }
   return `الموديل رفض الطلب (كود ${status}).`;
@@ -99,6 +227,8 @@ export function describeError(status: number, body: string): string {
 function line(obj: Record<string, unknown>): Uint8Array {
   return enc.encode(`${JSON.stringify(obj)}\n`);
 }
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 async function* sseLines(stream: ReadableStream<Uint8Array>): AsyncGenerator<string> {
   const reader = stream.getReader();
@@ -145,10 +275,8 @@ async function geminiCall(opts: {
     topP: 0.95,
     maxOutputTokens: opts.maxTokens,
   };
-  if (opts.stream && /flash/i.test(opts.model)) {
-    // Thinking makes flash models slower with little gain for study answers.
-    generationConfig.thinkingConfig = { thinkingBudget: 0 };
-  }
+  const wantsThinking = opts.stream && /flash/i.test(opts.model) && !/lite/i.test(opts.model) && !noThinking.has(opts.model);
+  if (wantsThinking) generationConfig.thinkingConfig = { thinkingBudget: 0 };
 
   const body: Record<string, unknown> = {
     systemInstruction: { parts: [{ text: opts.system }] },
@@ -158,7 +286,7 @@ async function geminiCall(opts: {
 
   const method = opts.stream ? 'streamGenerateContent' : 'generateContent';
   const query = opts.stream ? '?alt=sse&key=' : '?key=';
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+  const url = `${GEMINI_BASE}/v1beta/models/${encodeURIComponent(
     opts.model,
   )}:${method}${query}${encodeURIComponent(opts.key)}`;
 
@@ -172,9 +300,12 @@ async function geminiCall(opts: {
 
   let res = await send();
   if (!res.ok && generationConfig.thinkingConfig) {
-    await res.text().catch(() => '');
-    delete generationConfig.thinkingConfig;
-    res = await send();
+    const first = await res.text().catch(() => '');
+    if (/thinking/i.test(first) || res.status === 400) {
+      noThinking.add(opts.model);
+      delete generationConfig.thinkingConfig;
+      res = await send();
+    }
   }
   return res;
 }
@@ -187,44 +318,79 @@ async function* geminiDeltas(opts: {
   maxTokens: number;
   signal?: AbortSignal;
 }): AsyncGenerator<string> {
-  let lastError = '';
+  const deadline = Date.now() + 44000;
   let lastStatus = 0;
+  let lastError = '';
+  let sawBusy = false;
 
   for (const model of opts.models) {
-    const res = await geminiCall({ ...opts, model, stream: true });
-    if (!res.ok) {
-      lastStatus = res.status;
-      lastError = await res.text().catch(() => '');
-      // A rejected model name is worth retrying with the next candidate.
-      const retriable = res.status === 404 || (res.status === 400 && /model/i.test(lastError));
-      if (retriable) continue;
-      throw new Error(describeError(res.status, lastError));
-    }
-    if (!res.body) throw new Error('مفيش رد من الموديل.');
-
-    for await (const payload of sseLines(res.body)) {
-      let data: any;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (Date.now() > deadline) break;
+      let res: Response;
       try {
-        data = JSON.parse(payload);
-      } catch {
+        res = await geminiCall({ ...opts, model, stream: true });
+      } catch (err: any) {
+        if (String(err?.name) === 'AbortError' || String(err?.name) === 'TimeoutError') throw err;
+        lastStatus = 0;
+        lastError = String(err?.message || err);
+        await sleep(400);
         continue;
       }
-      const parts = data?.candidates?.[0]?.content?.parts;
-      if (Array.isArray(parts)) {
-        for (const p of parts) {
-          if (typeof p?.text === 'string' && p.text) yield p.text;
+
+      if (res.ok && res.body) {
+        let produced = false;
+        let streamError: any = null;
+        try {
+          for await (const payload of sseLines(res.body)) {
+            let data: any;
+            try {
+              data = JSON.parse(payload);
+            } catch {
+              continue;
+            }
+            if (data?.promptFeedback?.blockReason) {
+              throw new Error('الموديل رفض السؤال ده. جرّب تعيد صياغته.');
+            }
+            const parts = data?.candidates?.[0]?.content?.parts;
+            if (Array.isArray(parts)) {
+              for (const p of parts) {
+                if (typeof p?.text === 'string' && p.text) {
+                  produced = true;
+                  yield p.text;
+                }
+              }
+            }
+          }
+        } catch (err: any) {
+          streamError = err;
         }
+        if (!streamError) return;
+        if (produced) throw streamError;
+        lastError = String(streamError?.message || streamError);
+        lastStatus = 0;
+        break; // nothing came out, try the next model
       }
-      const blocked = data?.promptFeedback?.blockReason || data?.candidates?.[0]?.finishReason;
-      if (data?.promptFeedback?.blockReason) {
-        throw new Error('الموديل رفض السؤال ده. جرّب تعيد صياغته.');
+
+      lastStatus = res.status;
+      lastError = await res.text().catch(() => '');
+      const busy = res.status === 503 || res.status === 429;
+      if (busy) {
+        sawBusy = true;
+        coolDown.set(model, Date.now() + COOLDOWN_MS);
+        if (attempt < 2) {
+          await sleep(attempt === 0 ? 600 : 1500);
+          continue;
+        }
+        coolDown.set(model, Date.now() + COOLDOWN_MS);
+        break;
       }
-      void blocked;
+      if (res.status === 404 || (res.status === 400 && /model/i.test(lastError))) break;
+      throw new Error(describeError(res.status, lastError));
     }
-    return;
   }
 
-  throw new Error(describeError(lastStatus || 404, lastError));
+  if (sawBusy && !lastStatus) lastStatus = 503;
+  throw new Error(describeError(lastStatus || 503, lastError));
 }
 
 async function* anthropicDeltas(opts: {
@@ -259,7 +425,7 @@ async function* anthropicDeltas(opts: {
     if (!res.ok || !res.body) {
       lastStatus = res.status;
       lastBody = await res.text().catch(() => '');
-      if (res.status === 404 || (res.status === 400 && /model/i.test(lastBody))) continue;
+      if (res.status === 404 || res.status === 429 || res.status === 503) continue;
       throw new Error(describeError(res.status, lastBody));
     }
     for await (const payload of sseLines(res.body)) {
@@ -276,7 +442,7 @@ async function* anthropicDeltas(opts: {
     }
     return;
   }
-  throw new Error(describeError(lastStatus || 404, lastBody));
+  throw new Error(describeError(lastStatus || 503, lastBody));
 }
 
 const DEMO_TEXT = [
@@ -321,9 +487,15 @@ export function streamAnswer(opts: {
           return;
         }
 
-        const resolved = modelCandidates();
-        if (!resolved) {
+        const resolved = await resolveModels();
+        if (!resolved.provider) {
           send({ e: 'مفيش مفتاح للموديل على السيرفر. ضيف GEMINI_API_KEY في إعدادات Vercel (Settings ← Environment Variables) واعمل Redeploy.' });
+          send({ d: 1 });
+          controller.close();
+          return;
+        }
+        if (!resolved.models.length) {
+          send({ e: resolved.error || 'مش لاقي موديل متاح للمفتاح ده دلوقتي.' });
           send({ d: 1 });
           controller.close();
           return;
@@ -376,13 +548,16 @@ export function streamAnswer(opts: {
 
 /** One tiny live call, used by /api/health so a screenshot names the real problem. */
 export async function probe(): Promise<Record<string, unknown>> {
-  const resolved = modelCandidates();
-  if (!resolved) {
+  const resolved = await resolveModels();
+  if (!resolved.provider) {
     return { ok: false, reason: 'no-key', message: 'مفيش أي مفتاح موديل في متغيرات البيئة.' };
   }
-  const attempts: Array<Record<string, unknown>> = [];
+  if (!resolved.models.length) {
+    return { ok: false, reason: 'no-models', message: resolved.error || 'مفيش موديل متاح.' };
+  }
 
-  for (const model of resolved.models) {
+  const attempts: Array<Record<string, unknown>> = [];
+  for (const model of resolved.models.slice(0, 4)) {
     try {
       if (resolved.provider === 'gemini') {
         const res = await geminiCall({
@@ -403,7 +578,7 @@ export async function probe(): Promise<Record<string, unknown>> {
           }
           return { ok: true, model, reply: text.trim().slice(0, 40), attempts };
         }
-        attempts.push({ model, status: res.status, message: describeError(res.status, body), raw: body.slice(0, 180) });
+        attempts.push({ model, status: res.status, message: describeError(res.status, body), raw: body.slice(0, 160) });
         if (res.status === 401 || res.status === 403 || /api key not valid|api_key_invalid/i.test(body)) break;
       } else {
         const res = await fetch('https://api.anthropic.com/v1/messages', {
@@ -413,11 +588,7 @@ export async function probe(): Promise<Record<string, unknown>> {
             'x-api-key': anthropicKey()?.value || '',
             'anthropic-version': '2023-06-01',
           },
-          body: JSON.stringify({
-            model,
-            max_tokens: 12,
-            messages: [{ role: 'user', content: 'اكتب: تمام' }],
-          }),
+          body: JSON.stringify({ model, max_tokens: 12, messages: [{ role: 'user', content: 'اكتب: تمام' }] }),
         });
         const body = await res.text();
         if (res.ok) {
@@ -429,8 +600,8 @@ export async function probe(): Promise<Record<string, unknown>> {
           }
           return { ok: true, model, reply: text.trim().slice(0, 40), attempts };
         }
-        attempts.push({ model, status: res.status, message: describeError(res.status, body), raw: body.slice(0, 180) });
-        if (res.status === 401 || res.status === 403 || /api key not valid|api_key_invalid/i.test(body)) break;
+        attempts.push({ model, status: res.status, message: describeError(res.status, body), raw: body.slice(0, 160) });
+        if (res.status === 401 || res.status === 403) break;
       }
     } catch (err: any) {
       attempts.push({ model, status: 0, message: `مش قادر أوصل لخدمة الموديل: ${String(err?.message || err).slice(0, 120)}` });
@@ -439,4 +610,16 @@ export async function probe(): Promise<Record<string, unknown>> {
 
   const first = attempts[0] || {};
   return { ok: false, reason: 'provider-error', message: first.message || 'الموديل مش راضي يرد.', attempts };
+}
+
+export function modelReport(resolved: Resolution) {
+  return {
+    discovered: resolved.discovered.slice(0, 20),
+    discoveredCount: resolved.discovered.length,
+    chosen: resolved.models[0] || null,
+    order: resolved.models.slice(0, 6),
+    preferred: resolved.preferred,
+    preferredUsable: resolved.preferredUsable,
+    coolingDown: Array.from(coolDown.keys()),
+  };
 }

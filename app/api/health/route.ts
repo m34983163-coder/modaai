@@ -1,19 +1,26 @@
-import { configSummary, probe } from '@/lib/ai';
+import { configSummary, modelReport, probe, resolveModels } from '@/lib/ai';
 
 export const runtime = 'nodejs';
 export const maxDuration = 30;
 export const dynamic = 'force-dynamic';
 
 /**
- * Open /api/health on the deployed site to see exactly why the chat is failing:
- * which key variables exist, which model was picked, and a live one-word test.
- * No secret values are returned, only variable names and lengths.
+ * Open /api/health on the deployed site to see how the model is chosen:
+ * which key variable exists, which models the key can actually use, which one
+ * was picked, and the result of one tiny live call. Names only, never secrets.
  */
 export async function GET() {
   const started = Date.now();
   const config = configSummary();
+  let models: Record<string, unknown> = {};
   let live: Record<string, unknown>;
   try {
+    const resolved = await resolveModels();
+    models = {
+      ...modelReport(resolved),
+      preferredIgnored: !!resolved.preferred && !resolved.preferredUsable,
+      discoveryError: resolved.error,
+    };
     live = await probe();
   } catch (err: any) {
     live = { ok: false, reason: 'crash', message: String(err?.message || err).slice(0, 200) };
@@ -21,8 +28,9 @@ export async function GET() {
   return Response.json(
     {
       app: 'RekoAi',
-      ok: live?.ok === true,
+      ok: (live as any)?.ok === true,
       config,
+      models,
       live,
       ms: Date.now() - started,
       time: new Date().toISOString(),
