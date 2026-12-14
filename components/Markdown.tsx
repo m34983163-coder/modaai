@@ -1,76 +1,174 @@
-import React from "react";
+import React from 'react';
 
-function inline(text: string, keyPrefix: string): React.ReactNode[] {
-  const nodes: React.ReactNode[] = [];
-  const regex = /\*\*([^*]+)\*\*|`([^`]+)`/g;
+const MATH_CHARS =
+  'A-Za-z0-9\u00B2\u00B3\u207F\u2070-\u2079\u2080-\u2089\u2032\u03C0\u221A\u2211\u222B\u221E\'()\\[\\].,\\s=+\\-\u00D7\u00F7*/^<>\u2264\u2265\u00B7';
+const OPS = '=+\\-\u00D7\u00F7*/^<>\u2264\u2265\u00B7\u221A';
+const mathRe = new RegExp(`[A-Za-z][${MATH_CHARS}]*[${OPS}][${MATH_CHARS}]*`, 'g');
+
+/** Isolates Latin/math runs so RTL text cannot mirror an equation. */
+function plainNodes(text: string, keyBase: string): React.ReactNode[] {
+  const out: React.ReactNode[] = [];
+  if (!text) return out;
+  mathRe.lastIndex = 0;
   let last = 0;
   let match: RegExpExecArray | null;
   let i = 0;
-  while ((match = regex.exec(text)) !== null) {
-    if (match.index > last) nodes.push(text.slice(last, match.index));
-    if (match[1]) nodes.push(<strong key={`${keyPrefix}-b-${i}`}>{match[1]}</strong>);
-    if (match[2]) nodes.push(<code key={`${keyPrefix}-c-${i}`}>{match[2]}</code>);
-    last = match.index + match[0].length;
-    i += 1;
+  while ((match = mathRe.exec(text)) !== null) {
+    const run = match[0];
+    const trimmed = run.replace(/[\s.,]+$/, '');
+    if (trimmed.length < 3) continue;
+    if (match.index > last) out.push(text.slice(last, match.index));
+    out.push(<bdi key={`${keyBase}-m${i++}`}>{trimmed}</bdi>);
+    last = match.index + trimmed.length;
+    mathRe.lastIndex = last;
   }
-  if (last < text.length) nodes.push(text.slice(last));
+  if (last < text.length) out.push(text.slice(last));
+  return out;
+}
+
+function renderInline(text: string, keyBase: string): React.ReactNode[] {
+  const nodes: React.ReactNode[] = [];
+  const pattern = /(\*\*[^*]+\*\*|__[^_]+__|`[^`]+`|\[[^\]]+\]\((?:https?:\/\/[^)\s]+)\)|\*[^*\n]+\*)/g;
+  let last = 0;
+  let match: RegExpExecArray | null;
+  let i = 0;
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > last) nodes.push(...plainNodes(text.slice(last, match.index), `${keyBase}-p${i}`));
+    const token = match[0];
+    const key = `${keyBase}-i${i++}`;
+    if (token.startsWith('**') || token.startsWith('__')) {
+      nodes.push(<strong key={key}>{token.slice(2, -2)}</strong>);
+    } else if (token.startsWith('`')) {
+      nodes.push(<code key={key}>{token.slice(1, -1)}</code>);
+    } else if (token.startsWith('[')) {
+      const m = /^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/.exec(token);
+      if (m) {
+        nodes.push(
+          <a key={key} href={m[2]} target="_blank" rel="noreferrer noopener">
+            {m[1]}
+          </a>,
+        );
+      } else {
+        nodes.push(...plainNodes(token, `${keyBase}-t${i}`));
+      }
+    } else if (token.startsWith('*')) {
+      nodes.push(<em key={key}>{token.slice(1, -1)}</em>);
+    } else {
+      nodes.push(...plainNodes(token, `${keyBase}-x${i}`));
+    }
+    last = match.index + token.length;
+  }
+  if (last < text.length) nodes.push(...plainNodes(text.slice(last), `${keyBase}-e`));
   return nodes;
 }
 
-type Block = { type: "h" | "p" | "li"; text: string };
-
 export default function Markdown({ text }: { text: string }) {
-  const lines = text.replace(/\r/g, "").split("\n");
-  const blocks: Block[] = [];
-
-  for (const rawLine of lines) {
-    const line = rawLine.trimEnd();
-    if (!line.trim()) {
-      blocks.push({ type: "p", text: "" });
-      continue;
-    }
-    const heading = line.match(/^#{1,6}\s+(.*)$/);
-    if (heading) {
-      blocks.push({ type: "h", text: heading[1] });
-      continue;
-    }
-    const bullet = line.match(/^\s*(?:[-*•]|\d+[.)])\s+(.*)$/);
-    if (bullet) {
-      blocks.push({ type: "li", text: bullet[1] });
-      continue;
-    }
-    blocks.push({ type: "p", text: line });
-  }
-
-  const out: React.ReactNode[] = [];
-  let list: string[] = [];
+  const lines = (text || '').replace(/\r/g, '').split('\n');
+  const blocks: React.ReactNode[] = [];
+  let i = 0;
   let key = 0;
 
-  const flush = () => {
-    if (list.length === 0) return;
-    out.push(
-      <ul key={`ul-${key++}`}>
-        {list.map((item, idx) => (
-          <li key={idx}>{inline(item, `li-${key}-${idx}`)}</li>
-        ))}
-      </ul>,
+  const flushList = (items: string[], ordered: boolean) => {
+    if (!items.length) return;
+    const Tag = ordered ? 'ol' : 'ul';
+    blocks.push(
+      React.createElement(
+        Tag,
+        { key: `l${key++}` },
+        items.map((item, idx) => <li key={`${key}-${idx}`}>{renderInline(item, `${key}-${idx}`)}</li>),
+      ),
     );
-    list = [];
   };
 
-  for (const block of blocks) {
-    if (block.type === "li") {
-      list.push(block.text);
+  while (i < lines.length) {
+    const line = lines[i];
+
+    if (/^```/.test(line.trim())) {
+      i += 1;
+      const code: string[] = [];
+      while (i < lines.length && !/^```/.test(lines[i].trim())) {
+        code.push(lines[i]);
+        i += 1;
+      }
+      i += 1;
+      blocks.push(
+        <pre key={`p${key++}`}>
+          <code>{code.join('\n')}</code>
+        </pre>,
+      );
       continue;
     }
-    flush();
-    if (block.type === "h") {
-      out.push(<h3 key={`h-${key++}`}>{inline(block.text, `h-${key}`)}</h3>);
-    } else if (block.text.trim()) {
-      out.push(<p key={`p-${key++}`}>{inline(block.text, `p-${key}`)}</p>);
-    }
-  }
-  flush();
 
-  return <div className="md">{out}</div>;
+    const heading = /^(#{1,4})\s+(.*)$/.exec(line);
+    if (heading) {
+      const level = Math.min(heading[1].length + 2, 5);
+      blocks.push(
+        React.createElement(
+          `h${level}`,
+          { key: `h${key++}` },
+          renderInline(heading[2], `h${key}`),
+        ),
+      );
+      i += 1;
+      continue;
+    }
+
+    if (/^\s*([-*•])\s+/.test(line)) {
+      const items: string[] = [];
+      while (i < lines.length && /^\s*([-*•])\s+/.test(lines[i])) {
+        items.push(lines[i].replace(/^\s*([-*•])\s+/, ''));
+        i += 1;
+      }
+      flushList(items, false);
+      continue;
+    }
+
+    if (/^\s*\d+[.)]\s+/.test(line)) {
+      const items: string[] = [];
+      while (i < lines.length && /^\s*\d+[.)]\s+/.test(lines[i])) {
+        items.push(lines[i].replace(/^\s*\d+[.)]\s+/, ''));
+        i += 1;
+      }
+      flushList(items, true);
+      continue;
+    }
+
+    if (/^\s*>\s?/.test(line)) {
+      const quote: string[] = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        quote.push(lines[i].replace(/^\s*>\s?/, ''));
+        i += 1;
+      }
+      blocks.push(<blockquote key={`q${key++}`}>{renderInline(quote.join(' '), `q${key}`)}</blockquote>);
+      continue;
+    }
+
+    if (/^\s*(-{3,}|_{3,})\s*$/.test(line)) {
+      blocks.push(<hr key={`r${key++}`} />);
+      i += 1;
+      continue;
+    }
+
+    if (!line.trim()) {
+      i += 1;
+      continue;
+    }
+
+    const para: string[] = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !/^```/.test(lines[i].trim()) &&
+      !/^(#{1,4})\s+/.test(lines[i]) &&
+      !/^\s*([-*•])\s+/.test(lines[i]) &&
+      !/^\s*\d+[.)]\s+/.test(lines[i]) &&
+      !/^\s*>\s?/.test(lines[i])
+    ) {
+      para.push(lines[i]);
+      i += 1;
+    }
+    blocks.push(<p key={`t${key++}`}>{renderInline(para.join('\n'), `t${key}`)}</p>);
+  }
+
+  return <div className="md">{blocks}</div>;
 }

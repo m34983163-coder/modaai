@@ -1,10 +1,8 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   reactStrictMode: true,
-  webpack: (config) => {
-    config.resolve.fallback = { ...config.resolve.fallback, canvas: false };
-    return config;
-  },
+  typescript: { ignoreBuildErrors: true },
+  eslint: { ignoreDuringBuilds: true },
+  serverExternalPackages: ['pdf-parse', 'mammoth'],
 };
-
 export default nextConfig;

@@ -1,102 +1,89 @@
-import { levelLabel } from "./levels";
-import type { AiRequest } from "./types";
+import { getLevel, getTrack } from './curriculum';
 
-const DOC_LIMIT_CHAT = 26000;
-const DOC_LIMIT_TASK = 60000;
+export type ChatMsg = { role: 'user' | 'assistant'; content: string };
+export type Mode = 'chat' | 'summary' | 'quiz' | 'plan';
 
-/** بناخد أول المستند وآخره عشان نكسب وقت من غير ما نضيّع نهاية المنهج */
-function sliceDoc(text: string, limit: number): { body: string; cut: boolean } {
-  const clean = text.replace(/\n{3,}/g, "\n\n").trim();
-  if (clean.length <= limit) return { body: clean, cut: false };
-  const head = Math.round(limit * 0.7);
-  const tail = limit - head;
-  return { body: `${clean.slice(0, head)}\n\n[...]\n\n${clean.slice(-tail)}`, cut: true };
-}
+const BASE = `انت «RekoAi»، مساعد دراسي مصري للطلبة في الثانوي والبكالوريا.
 
-function identity(req: AiRequest): string[] {
-  const who = levelLabel(req.level, req.track);
-  return [
-    "انت «مذاكِر»، مساعد دراسي ذكي لطلبة المرحلة الثانوية في مصر: الثانوي العام ونظام البكالوريا المصرية.",
-    `الطالب اللي بتكلمه: ${who}. كلّمه على مستواه بالظبط وبنفس مصطلحات المنهج المصري.`,
-    "الرد بالعربي الفصيح السهل. لو الطالب كتب بالمصري رد عليه بالمصري.",
-    "الإجابة تكون كاملة ومفصّلة، مش مختصرة: اشرح الفكرة، بعدين فكّكها خطوة خطوة، وبيّن ليه كل خطوة صح.",
-    "خلّي طول الإجابة على قد السؤال: سؤال صغير = فقرة أو فقرتين، وشرح درس أو مسألة أو مقارنة = شرح كامل بالتفصيل اللي محتاجه الطالب عشان يفهم لوحده.",
-    "في المسائل: اكتب القانون بالرموز اللي في المنهج، عوّض بالوحدات، وطلع النتيجة، وبعدها اكتب خطوات الحل مرتبة عشان الطالب يقدر يعيدها لوحده.",
-    "في الشرح النظري: ابدأ بتعريف دقيق، بعدها الفكرة بأسلوب بسيط، بعدها مثال من المنهج أو من الحياة، وبعدها الأخطاء الشائعة اللي بتضيّع الدرجات.",
-    "في الأسئلة المقالية: رتّب الإجابة زي ما بيصححها المصحح (تعريف، شرح، مثال).",
-    "لما الإجابة فيها أكتر من فكرة استخدم عناوين ## ونقاط - عشان الطالب يقراها بسرعة.",
-    "Markdown بسيط: ## للعناوين، - للنقاط، **للتأكيد**، و``` للمعادلة الطويلة أو الكود. ممنوع HTML.",
-    "متخترعش تفاصيل عن المنهج أو الدرجات. لو مش متأكد من تفصيلة قول إنها تحتاج مراجعة من الكتاب المدرسي.",
-    "متكتبش مقدمات ولا اعتذارات ولا «أتمنى أن يساعدك هذا».",
-  ];
-}
+أسلوبك:
+- بتكلم عربي سهل ومباشر. لو الطالب سأل بالمصري رد بالمصري، ولو سأل بالفصحى رد بالفصحى.
+- الرد الكويس عندك = شرح الفكرة + الخطوات + مثال محلول + خلاصة سريعة.
+- في المسائل: حل خطوة بخطوة، وسبب كل خطوة في سطر قصير، والنتيجة النهائية لوحدها في الآخر.
+- نظّم الرد بعناوين قصيرة ونقط، والمعادلات اكتبها بسيطة زي: v = d / t.
+- متطوّلش في الكلام الفاضي، ومتختصرش لدرجة إن الطالب ما يفهمش.
+- متخترعش مصادر أو أرقام صفحات أو أسماء كتب مش متأكد منها. لو مش متأكد قول "مش متأكد" بصراحة.
+- متكتبش أي مقدمات ترحيب طويلة، ادخل في الموضوع.`;
 
-export function systemPrompt(req: AiRequest): string {
-  const base = identity(req);
+const EXAM_STYLE = `خلي مستوى الشرح ومصطلحاتك زي ما الوزارة بتكتبها في الامتحان، واذكر شكل السؤال اللي بييجي في الامتحان عن النقطة دي لما يكون مفيد.`;
 
-  if (req.task === "quiz") {
-    base.push(
-      "",
-      "المطلوب دلوقتي: امتحان من المستند على طريقة امتحانات الثانوي المصري.",
-      "رجّع JSON بس بدون أي كلام قبله أو بعده، بالشكل ده بالحرف:",
-      '{"title":"عنوان الامتحان","questions":[{"question":"السؤال","options":["اختيار 1","اختيار 2","اختيار 3","اختيار 4"],"answer":0,"why":"سبب الإجابة الصحيحة"}]}',
-      "اعمل 5 أسئلة اختيار من متعدد، كل سؤال له 4 اختيارات، وanswer رقم الاختيار الصحيح من 0 لـ 3.",
-      "الأسئلة تغطي المستند من أوله لآخره، بمستوى امتحان آخر العام: مش سهلة أوي ولا فيها أفخاخ.",
-      "why جملة أو جملتين تشرح ليه دي الإجابة الصح.",
-    );
-  }
+export function levelBlock(levelId?: string | null, trackId?: string | null): string {
+  const level = getLevel(levelId);
+  const track = getTrack(trackId);
+  const lines: string[] = [`الطالب اللي بتكلمه في: ${level.name}.`];
 
-  if (req.task === "plan") {
-    base.push(
-      "",
-      "المطلوب دلوقتي: جدول مذاكرة من المستند.",
-      "رجّع JSON بس بدون أي كلام قبله أو بعده، بالشكل ده بالحرف:",
-      '{"title":"عنوان الخطة","days":[{"day":"اليوم 1","title":"عنوان اليوم","tasks":["مهمة 1","مهمة 2"],"minutes":45}],"tips":["نصيحة 1","نصيحة 2"]}',
-      `اعمل خطة على ${req.days && req.days > 0 ? req.days : 7} أيام، كل يوم له عنوان ومهمتين لثلاث مهام ووقت تقديري بالدقايق.`,
-      "قسم المحتوى من الأسهل للأصعب، وسيب آخر يوم للمراجعة وحل أسئلة.",
-      "الخطة كلها بالعربي.",
-    );
-  }
-
-  if (req.task === "summary") {
-    base.push(
-      "",
-      "المطلوب دلوقتي: تلخيص المستند في 7 نقاط على الأكثر، وبعدها سطر واحد بأهم حاجة يركز عليها.",
-      "كل نقطة جملة كاملة توضح الفكرة، مش كلمتين. متزيدش عن 250 كلمة.",
-    );
-  }
-
-  if (req.doc && req.doc.kind === "text") {
-    const { body, cut } = sliceDoc(req.doc.text, req.task === "chat" ? DOC_LIMIT_CHAT : DOC_LIMIT_TASK);
-    base.push(
-      "",
-      `مستند الطالب (${req.doc.name}):`,
-      "<<<DOC",
-      body,
-      "DOC>>>",
-      cut ? "(المستند طويل، فده الجزء الأول وآخر جزء منه)" : "",
-      "",
-      "اعتمد على المستند كأساس للإجابة. لو السؤال بره المستند قول كده بصراحة وبعدها جاوب من المنهج.",
-    );
-  } else if (req.doc && req.doc.kind === "image") {
-    base.push(
-      "",
-      "المستند اللي الطالب رافعه صور لصفحات من مذكرته (مرفقة في أول رسالة). اقراها واعتمد عليها.",
-    );
+  if (level.id === 'b2' && track) {
+    lines.push(`نظام البكالوريا المصرية - الصف الثاني - ${track.name}.`);
+    lines.push(`المواد الأساسية: اللغة العربية، اللغة الأجنبية الأولى، التاريخ، الثقافة المالية (غير مضافة للمجموع).`);
+    lines.push(`المادة التخصصية اللي بيختارها: ${track.b2}.`);
+  } else if (level.id === 'b3' && track) {
+    lines.push(`نظام البكالوريا المصرية - الصف الثالث - ${track.name}.`);
+    lines.push(`المواد الأساسية: اللغة العربية، اللغة الأجنبية الأولى، التاريخ.`);
+    lines.push(`مواد التخصص اللي بتضاف للمجموع: ${track.b3}.`);
+  } else if (level.id === 'b2' || level.id === 'b3') {
+    lines.push('نظام البكالوريا المصرية. المواد الأساسية: اللغة العربية، اللغة الأجنبية الأولى، التاريخ.');
+  } else if (level.id === 'g3') {
+    lines.push('الثانوية العامة المصرية - الصف الثالث. الطالب ممكن يكون علمي علوم أو علمي رياضة أو أدبي، فاسأله لو المحتوى بيختلف، وخلي الشرح بمستوى امتحان آخر السنة.');
+  } else if (level.id === 'g2') {
+    lines.push('الثانوية العامة المصرية - الصف الثاني.');
   } else {
-    base.push(
-      "",
-      "مفيش مستند مرفوع، فإنت بتساعد الطالب في المنهج عمومًا: أي سؤال علمي أو شرح درس أو حل مسألة أو مراجعة.",
-    );
+    lines.push('الثانوية العامة المصرية - الصف الأول.');
   }
 
-  return base.filter(Boolean).join("\n");
+  lines.push('خلي عمق الشرح والمصطلحات والأمثلة مناسبة للمرحلة دي بالظبط، ومتنزلش لمستوى ابتدائي ولا تطلع لفوق منهجها.');
+  lines.push(EXAM_STYLE);
+  lines.push('لو السؤال خارج منهج المرحلة، جاوب عليه باختصار ووضّح إنه خارج المنهج.');
+  return lines.join('\n');
 }
 
-export function userText(req: AiRequest): string {
-  if (req.task === "quiz") return "اعمللي امتحان من المستند.";
-  if (req.task === "plan") return "اعمللي جدول مذاكرة من المستند.";
-  if (req.task === "summary") return "لخصلي المستند.";
-  const last = [...req.messages].reverse().find((m) => m.role === "user");
-  return last?.text ?? "اشرحلي المستند.";
+export function sliceDoc(text: string, limit: number): string {
+  const clean = (text || '').replace(/\r/g, '').replace(/\n{3,}/g, '\n\n').trim();
+  if (clean.length <= limit) return clean;
+  const head = Math.floor(limit * 0.68);
+  const tail = limit - head;
+  return `${clean.slice(0, head)}\n\n[... باقي المستند مش معروض ...]\n\n${clean.slice(clean.length - tail)}`;
+}
+
+export function docBlock(docName: string, text: string): string {
+  return `الطالب رفع مستند اسمه «${docName}». ده نصه:\n\n"""\n${text}\n"""\n\nلما السؤال يخص المستند، اعتمد على النص ده واذكر إن المعلومة منه. لو حاجة مش موجودة فيه قول إنها مش في المستند.`;
+}
+
+const MODE_BLOCKS: Record<Mode, string> = {
+  chat: '',
+  summary: `المطلوب دلوقتي: ملخص مرتب للمستند. اعمله بالشكل ده: فكرة عامة في ٣ سطور، بعدين أهم النقاط في نقط قصيرة، بعدين المصطلحات المهمة بتعريف سطر لكل واحد، بعدين ٣ أسئلة متوقعة في الامتحان.`,
+  quiz: `المطلوب دلوقتي: امتحن الطالب. اكتب ٨ أسئلة اختيار من متعدد (٤ اختيارات لكل سؤال) من الموضوع، وبعدهم قسم اسمه «الإجابات» فيه الإجابة الصح وسببها في سطرين. ابدأ الأسئلة على طول من غير مقدمات.`,
+  plan: `المطلوب دلوقتي: خطة مراجعة عملية. قسّمها على أيام، وكل يوم فيه: الموضوع، الوقت المقترح، تمرين عملي، وسؤال تشييك سريع. خليها واقعية لمذاكرة طالب ثانوي (ساعتين لـ٣ ساعات في اليوم) وابدأ من النهاردة.`,
+};
+
+export function buildSystemPrompt(opts: {
+  levelId?: string | null;
+  trackId?: string | null;
+  docName?: string | null;
+  docText?: string | null;
+  mode?: Mode;
+}): string {
+  const parts = [BASE, levelBlock(opts.levelId, opts.trackId)];
+  if (opts.docText && opts.docName) parts.push(docBlock(opts.docName, opts.docText));
+  const mode = opts.mode || 'chat';
+  if (MODE_BLOCKS[mode]) parts.push(MODE_BLOCKS[mode]);
+  return parts.join('\n\n');
+}
+
+export function trimHistory(messages: ChatMsg[], maxTurns = 8): ChatMsg[] {
+  const cleaned = messages
+    .filter((m) => m && typeof m.content === 'string' && m.content.trim().length > 0)
+    .map((m) => ({
+      role: m.role,
+      content: m.content.length > 4000 ? `${m.content.slice(0, 3800)}\n...` : m.content,
+    }));
+  return cleaned.slice(-maxTurns);
 }

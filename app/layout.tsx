@@ -1,29 +1,31 @@
-import type { Metadata, Viewport } from "next";
-import { Cairo } from "next/font/google";
-import "./globals.css";
-
-const cairo = Cairo({
-  subsets: ["arabic", "latin"],
-  weight: ["400", "500", "600", "700", "800"],
-  display: "swap",
-  variable: "--font-cairo",
-});
+import type { Metadata, Viewport } from 'next';
+import './globals.css';
 
 export const metadata: Metadata = {
-  title: "مذاكِر — مساعد الثانوي والبكالوريا",
-  description: "مساعد دراسي ذكي لطلبة الثانوي العام والبكالوريا: اسأل أي سؤال علمي، أو ارفع مذكرتك وخلّيه يشرحلك ويمتحنك ويعملك جدول مذاكرة.",
+  title: 'RekoAi — مساعدك الدراسي',
+  description: 'مساعد دراسي بالذكاء الاصطناعي للثانوي والبكالوريا: شرح، امتحانات، وخطط مراجعة على منهج مرحلتك.',
+  applicationName: 'RekoAi',
 };
 
 export const viewport: Viewport = {
-  themeColor: "#f6f7fa",
-  width: "device-width",
+  width: 'device-width',
   initialScale: 1,
   maximumScale: 1,
+  themeColor: '#07070c',
+  viewportFit: 'cover',
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="ar" dir="rtl" className={cairo.variable}>
+    <html lang="ar" dir="rtl">
+      <head>
+        <link rel="preconnect" href="https://fonts.googleapis.com" />
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
+        <link
+          href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@300;400;500;600;700&display=swap"
+          rel="stylesheet"
+        />
+      </head>
       <body>{children}</body>
     </html>
   );

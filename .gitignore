@@ -1,9 +1,5 @@
 node_modules
 .next
-out
-.env
-.env.local
-*.log
+.env*.local
 .DS_Store
-public/pdf.worker.min.mjs
-*.tsbuildinfo
+*.zip

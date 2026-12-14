@@ -1,61 +1,31 @@
-export type ChatRole = "user" | "assistant";
+export type Role = 'user' | 'assistant';
 
-export type ChatMessage = {
+export type Msg = {
   id: string;
-  role: ChatRole;
-  text: string;
-  quiz?: Quiz | null;
-  plan?: StudyPlan | null;
-  pending?: boolean;
-  streaming?: boolean;
+  role: Role;
+  content: string;
+  at: number;
   error?: boolean;
 };
 
-export type QuizQuestion = {
-  question: string;
-  options: string[];
-  answer: number;
-  why: string;
+export type Doc = {
+  name: string;
+  text: string;
+  chars: number;
 };
 
-export type Quiz = {
+export type Conversation = {
+  id: string;
   title: string;
-  questions: QuizQuestion[];
+  levelId: string;
+  trackId: string | null;
+  doc: Doc | null;
+  messages: Msg[];
+  createdAt: number;
+  updatedAt: number;
 };
 
-export type PlanDay = {
-  day: string;
-  title: string;
-  tasks: string[];
-  minutes: number;
-};
-
-export type StudyPlan = {
-  title: string;
-  days: PlanDay[];
-  tips: string[];
-};
-
-export type DocPayload =
-  | { kind: "text"; name: string; text: string }
-  | { kind: "image"; name: string; images: string[]; mime: string };
-
-export type AiTask = "chat" | "quiz" | "plan" | "summary";
-
-export type AiRequest = {
-  task: AiTask;
-  doc: DocPayload | null;
-  messages: { role: ChatRole; text: string }[];
-  days?: number;
-  level?: string;
-  track?: string;
-};
-
-export type AiResponse = {
-  ok: boolean;
-  text?: string;
-  quiz?: Quiz;
-  plan?: StudyPlan;
-  error?: string;
-  provider?: string;
+export type Prefs = {
+  levelId: string;
+  trackId: string | null;
 };
