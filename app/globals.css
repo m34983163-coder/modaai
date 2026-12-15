@@ -627,6 +627,168 @@ input, textarea { font-family: inherit; }
   animation: spin 0.8s linear infinite;
 }
 
+
+/* ---------- mode switch ---------- */
+.mode-switch {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 99px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.04);
+  margin-bottom: 8px;
+}
+.composer-wrap > .mode-switch { margin-inline: 0; }
+.mode-switch button {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12.5px;
+  padding: 5px 16px;
+  border-radius: 99px;
+  transition: background 0.15s, color 0.15s;
+}
+.mode-switch button.on { background: rgba(139, 123, 255, 0.24); color: #fff; }
+
+/* ---------- code blocks ---------- */
+.code-block {
+  margin: 0 0 14px;
+  border-radius: 14px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: #0c0e18;
+}
+.code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 12px;
+  background: rgba(255, 255, 255, 0.045);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+}
+.code-lang {
+  font-size: 11.5px;
+  letter-spacing: 0.4px;
+  color: #9aa3bd;
+  direction: ltr;
+  font-family: "SF Mono", ui-monospace, Menlo, monospace;
+  text-transform: lowercase;
+}
+.code-copy {
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.05);
+  color: #cfd4e4;
+  font-size: 11.5px;
+  padding: 3px 10px;
+  border-radius: 8px;
+}
+.code-copy:hover { background: rgba(255, 255, 255, 0.1); color: #fff; }
+.code-block pre {
+  margin: 0;
+  padding: 14px 14px 16px;
+  overflow-x: auto;
+  direction: ltr;
+  text-align: left;
+  background: transparent;
+  border: 0;
+}
+.code-block pre code {
+  background: none;
+  padding: 0;
+  font-size: 13px;
+  line-height: 1.75;
+  color: #e6e9f2;
+  font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+  white-space: pre;
+}
+
+/* highlight.js palette tuned to the app */
+.hljs { color: #e6e9f2; }
+.hljs-comment, .hljs-quote { color: #6b7394; font-style: italic; }
+.hljs-keyword, .hljs-selector-tag, .hljs-doctag { color: #c792ea; }
+.hljs-string, .hljs-regexp, .hljs-addition { color: #a5e075; }
+.hljs-number, .hljs-symbol, .hljs-bullet { color: #f78c6c; }
+.hljs-title, .hljs-title.function_, .hljs-section { color: #82aaff; }
+.hljs-title.class_, .hljs-type, .hljs-built_in { color: #ffcb6b; }
+.hljs-attr, .hljs-attribute, .hljs-property, .hljs-selector-attr { color: #35d6c4; }
+.hljs-variable, .hljs-template-variable, .hljs-params { color: #e6e9f2; }
+.hljs-literal, .hljs-deletion { color: #ff9cac; }
+.hljs-tag, .hljs-name, .hljs-selector-id, .hljs-selector-class { color: #f07178; }
+.hljs-meta { color: #8b7bff; }
+.hljs-operator, .hljs-punctuation { color: #a4a9bd; }
+.hljs-emphasis { font-style: italic; }
+.hljs-strong { font-weight: 700; }
+
+.side-note.warn { color: #f0b37e; }
+
+/* ---------- exported document ---------- */
+.export-doc {
+  background: #ffffff;
+  color: #12141c;
+  font-family: var(--font);
+  font-size: 15px;
+  line-height: 1.95;
+}
+.export-doc .export-inner { padding: 42px 40px 26px; }
+.export-doc .export-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding-bottom: 16px;
+  border-bottom: 2px solid #eceaf6;
+  margin-bottom: 24px;
+}
+.export-doc .export-brand { display: flex; align-items: center; gap: 10px; }
+.export-doc .export-name { font-size: 22px; font-weight: 700; direction: ltr; color: #12141c; }
+.export-doc .export-ai { color: #6f5cf0; }
+.export-doc .export-title { font-size: 17px; font-weight: 700; text-align: left; }
+.export-doc .export-sub { font-size: 12px; color: #6b7080; margin-top: 4px; text-align: left; }
+.export-doc .export-body h3 { font-size: 17px; margin: 18px 0 8px; }
+.export-doc .export-body h4 { font-size: 15.5px; margin: 16px 0 6px; }
+.export-doc .export-body h5 { font-size: 14.5px; margin: 14px 0 6px; color: #4a4f60; }
+.export-doc .export-body p { margin: 0 0 10px; }
+.export-doc .export-body ul, .export-doc .export-body ol {
+  margin: 0 0 12px;
+  padding-inline-start: 0;
+  padding-inline-end: 20px;
+  list-style-position: inside;
+}
+.export-doc .export-body li { margin-bottom: 5px; padding-inline-start: 4px; }
+.export-doc .code-copy { display: none; }
+.export-doc .plain-list { list-style: none; padding: 0; margin: 0 0 12px; }
+.export-doc .plain-list > li { margin-bottom: 6px; padding-inline-start: 0; }
+.export-doc .li-mark { color: #6f5cf0; font-weight: 700; margin-inline-end: 8px; }
+.export-doc .export-body li::marker { color: #6f5cf0; }
+.export-doc .export-body strong { color: #12141c; }
+.export-doc .export-body em { color: #4a4f60; }
+.export-doc .export-body code {
+  background: #f2f0fb;
+  color: #3b2f7a;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 13px;
+}
+.export-doc .export-body .code-block { border-color: #1c2130; }
+.export-doc .export-body .code-head { background: #161a28; }
+.export-doc .export-body .code-block pre code { color: #e6e9f2; background: transparent; }
+.export-doc .export-body blockquote {
+  margin: 0 0 12px;
+  padding: 8px 14px;
+  border-inline-start: 3px solid #8b7bff;
+  background: #f6f4ff;
+  color: #4a4f60;
+}
+.export-doc .export-foot {
+  margin-top: 24px;
+  padding-top: 10px;
+  border-top: 1px solid #eceaf4;
+  font-size: 11px;
+  color: #8a8f9c;
+  text-align: center;
+}
+
 /* ---------- sheet ---------- */
 .sheet-layer { position: fixed; inset: 0; z-index: 60; display: flex; align-items: flex-end; justify-content: center; }
 .sheet-scrim { position: absolute; inset: 0; border: 0; background: rgba(0, 0, 0, 0.6); backdrop-filter: blur(3px); animation: fade 0.2s both; }
@@ -720,6 +882,11 @@ input, textarea { font-family: inherit; }
   .thread { padding: 16px 12px 4px; }
   .composer-wrap { padding: 8px 12px calc(10px + env(safe-area-inset-bottom)); }
   .bubble { max-width: 90%; }
+}
+
+@media (max-width: 520px) {
+  .code-block pre code { white-space: pre-wrap; word-break: break-word; }
+  .code-block pre { overflow-x: hidden; }
 }
 
 @media (max-width: 420px) {

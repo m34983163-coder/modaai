@@ -6,6 +6,7 @@ import Markdown from './Markdown';
 import LevelSheet from './LevelSheet';
 import { getLevel, getTrack } from '@/lib/curriculum';
 import type { Conversation, Doc, Msg, Prefs } from '@/lib/types';
+import { exportImage, exportPdf } from '@/lib/export';
 import {
   BookIcon,
   CheckIcon,
@@ -86,6 +87,19 @@ const DOC_CARDS = [
   { title: 'خطة مذاكرة', body: 'اعملي خطة مذاكرة للمستند على ٥ أيام.', icon: 'chev', mode: 'plan' },
 ];
 
+const CODING_CARDS = [
+  { title: 'اشرحلي كود', body: 'الصق الكود وأنا أشرحه سطر سطر وأقولك هو بيعمل إيه بالظبط.', icon: 'book', mode: 'code' },
+  { title: 'صلّح الخطأ', body: 'الكود بيدي خطأ ومش عارف السبب — عايز السبب والتصليح.', icon: 'check', mode: 'code' },
+  { title: 'اكتبلي دالة', body: 'اكتبلي دالة نظيفة بلغة بايثون أو JavaScript لطلب معين.', icon: 'spark', mode: 'code' },
+  { title: 'راجع كودي', body: 'راجع الكود ده في النظافة والأداء والأمان وقولي إيه اللي يتحسن.', icon: 'chev', mode: 'code' },
+];
+
+const CHIPS_CODING = [
+  { label: 'اشرحلي كود', mode: 'code', text: 'اشرحلي الكود ده سطر سطر.' },
+  { label: 'صلّح الخطأ', mode: 'code', text: 'الكود ده فيه خطأ، عايز أعرف السبب والتصليح.' },
+  { label: 'راجع كودي', mode: 'code', text: 'راجع الكود ده من ناحية النظافة والأداء والأمان.' },
+];
+
 const CHIPS_FREE = [
   { label: 'اشرحلي مفهوم', mode: 'chat', text: 'اشرحلي مفهوم صعب في منهجي بطريقة سهلة.' },
   { label: 'امتحنّي', mode: 'quiz', text: 'امتحنّي على اللي خدته.' },
@@ -98,7 +112,7 @@ const CHIPS_DOC = [
   { label: 'خطة مذاكرة', mode: 'plan', text: 'اعملي خطة مذاكرة للمستند.' },
 ];
 
-type Mode = 'chat' | 'summary' | 'quiz' | 'plan';
+type Mode = 'chat' | 'summary' | 'quiz' | 'plan' | 'code';
 
 function dayGroup(ts: number): string {
   const now = new Date();
@@ -113,7 +127,7 @@ export default function App() {
   const router = useRouter();
   const [convos, setConvos] = useState<Conversation[]>([]);
   const [activeId, setActiveId] = useState<string>('');
-  const [prefs, setPrefs] = useState<Prefs>({ levelId: 'g3', trackId: null });
+  const [prefs, setPrefs] = useState<Prefs>({ levelId: 'g3', trackId: null, mode: 'study' });
   const [ready, setReady] = useState(false);
 
   const [streaming, setStreaming] = useState(false);
@@ -122,6 +136,8 @@ export default function App() {
   const [sheet, setSheet] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [pending, setPending] = useState<PendingImage[]>([]);
+  const [exporting, setExporting] = useState<string | null>(null);
+  const [singleUseStored, setSingleUseStored] = useState<boolean | null>(null);
   const [notice, setNotice] = useState('');
   const [renaming, setRenaming] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
@@ -152,7 +168,13 @@ export default function App() {
       let loadedPrefs: Prefs = { levelId: 'g3', trackId: null };
       if (rawPrefs) {
         const p = JSON.parse(rawPrefs);
-        if (p && typeof p.levelId === 'string') loadedPrefs = { levelId: p.levelId, trackId: p.trackId ?? null };
+        if (p && typeof p.levelId === 'string') {
+          loadedPrefs = {
+            levelId: p.levelId,
+            trackId: p.trackId ?? null,
+            mode: p.mode === 'coding' ? 'coding' : 'study',
+          };
+        }
       }
       setPrefs(loadedPrefs);
       if (loaded.length) {
@@ -187,6 +209,19 @@ export default function App() {
       }
     }, 350);
   }, [convos, prefs, ready]);
+
+  useEffect(() => {
+    let alive = true;
+    fetch('/api/status')
+      .then((r) => r.json())
+      .then((d) => {
+        if (alive) setSingleUseStored(!!d?.singleUseStored);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   useEffect(() => {
     const el = threadRef.current;
@@ -386,9 +421,10 @@ export default function App() {
       const conv = ensureActive();
       setDraft('');
       setPending([]);
-      void runTurn(conv, value || 'اشرحلي اللي في الصورة دي.', mode, images);
+      const effective: Mode = prefs.mode === 'coding' ? 'code' : mode;
+      void runTurn(conv, value || 'اشرحلي اللي في الصورة دي.', effective, images);
     },
-    [ensureActive, pending, runTurn, streaming],
+    [ensureActive, pending, prefs.mode, runTurn, streaming],
   );
 
   const regenerate = useCallback(() => {
@@ -476,6 +512,29 @@ export default function App() {
     [ensureActive, streaming, uploading],
   );
 
+  const doExport = useCallback(
+    async (msgId: string, kind: 'pdf' | 'png') => {
+      const el = document.getElementById(`md-${msgId}`);
+      if (!el) return;
+      setExporting(`${msgId}-${kind}`);
+      setNotice('');
+      try {
+        const meta = {
+          title: (active && active.title) || 'RekoAi',
+          level: `${getLevel(active?.levelId || prefs.levelId).name}${track ? ` - ${track.name}` : ''}`,
+          mode: prefs.mode === 'coding' ? 'وضع البرمجة' : 'وضع الدراسة',
+        };
+        if (kind === 'pdf') await exportPdf(el.innerHTML, meta);
+        else await exportImage(el.innerHTML, meta);
+      } catch (err: any) {
+        setNotice(`التصدير مش شغال دلوقتي: ${String(err?.message || err).slice(0, 140)}`);
+      } finally {
+        setExporting(null);
+      }
+    },
+    [active, prefs.levelId, prefs.mode, track],
+  );
+
   const handleFiles = useCallback(
     async (files: File[]) => {
       if (streaming) return;
@@ -530,8 +589,9 @@ export default function App() {
   }, [router]);
 
   const messages = active?.messages ?? [];
-  const cards = active?.doc ? DOC_CARDS : FREE_CARDS;
-  const chips = active?.doc ? CHIPS_DOC : CHIPS_FREE;
+  const coding = prefs.mode === 'coding';
+  const cards = coding ? CODING_CARDS : active?.doc ? DOC_CARDS : FREE_CARDS;
+  const chips = coding ? CHIPS_CODING : active?.doc ? CHIPS_DOC : CHIPS_FREE;
 
   const grouped = useMemo(() => {
     const buckets = new Map<string, Conversation[]>();
@@ -641,6 +701,9 @@ export default function App() {
             <ChevronIcon width={15} height={15} />
           </button>
           <p className="side-note">المحادثات محفوظة على الجهاز ده بس</p>
+          {singleUseStored === false ? (
+            <p className="side-note warn">الرموز مرة واحدة على السيرفر الشغال بس لحد ما يتضاف التخزين</p>
+          ) : null}
           <button className="logout" onClick={logout}>
             خروج
           </button>
@@ -676,8 +739,9 @@ export default function App() {
                 أهلاً بيك في <span className="grad-text">RekoAi</span>
               </h2>
               <p className="empty-sub">
-                اسأل في أي حاجة في منهج {level.name}
-                {track ? ` - ${track.name}` : ''}، أو ارفع مذكرتك وأنا أشرحلك منها.
+                {coding
+                  ? 'وضع البرمجة: الصق كود أو اشرح مشكلة، وأنا أشرح وأصلّح وأكتب كود نظيف بلون.'
+                  : `اسأل في أي حاجة في منهج ${level.name}${track ? ` - ${track.name}` : ''}، أو ارفع مذكرتك وأنا أشرحلك منها.`}
               </p>
               <div className="cards">
                 {cards.map((card) => (
@@ -712,7 +776,7 @@ export default function App() {
                     </span>
                     <div className="bot-body">
                       {msg.content ? (
-                        <Markdown text={msg.content} />
+                        <Markdown text={msg.content} id={`md-${msg.id}`} />
                       ) : thinking ? (
                         <div className="thinking">
                           <span className="thinking-name">RekoAi</span>
@@ -741,6 +805,20 @@ export default function App() {
                               إعادة التوليد
                             </button>
                           ) : null}
+                          <button
+                            className="mini-btn"
+                            onClick={() => doExport(msg.id, 'pdf')}
+                            disabled={exporting === `${msg.id}-pdf`}
+                          >
+                            {exporting === `${msg.id}-pdf` ? 'بيجهز…' : 'PDF'}
+                          </button>
+                          <button
+                            className="mini-btn"
+                            onClick={() => doExport(msg.id, 'png')}
+                            disabled={exporting === `${msg.id}-png`}
+                          >
+                            {exporting === `${msg.id}-png` ? 'بيجهز…' : 'صورة'}
+                          </button>
                         </div>
                       ) : null}
                     </div>
@@ -774,6 +852,23 @@ export default function App() {
               </button>
             </div>
           ) : null}
+
+          <div className="mode-switch" role="tablist">
+            <button
+              type="button"
+              className={coding ? '' : 'on'}
+              onClick={() => setPrefs((p) => ({ ...p, mode: 'study' }))}
+            >
+              دراسة
+            </button>
+            <button
+              type="button"
+              className={coding ? 'on' : ''}
+              onClick={() => setPrefs((p) => ({ ...p, mode: 'coding' }))}
+            >
+              برمجة
+            </button>
+          </div>
 
           {pending.length ? (
             <div className="pending-row">

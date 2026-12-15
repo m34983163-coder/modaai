@@ -1,4 +1,7 @@
-import React from 'react';
+'use client';
+
+import React, { useState } from 'react';
+import { highlightCode } from '@/lib/highlight';
 
 const MATH_CHARS =
   'A-Za-z0-9\u00B2\u00B3\u207F\u2070-\u2079\u2080-\u2089\u2032\u03C0\u221A\u2211\u222B\u221E\'()\\[\\].,\\s=+\\-\u00D7\u00F7*/^<>\u2264\u2265\u00B7';
@@ -62,7 +65,39 @@ function renderInline(text: string, keyBase: string): React.ReactNode[] {
   return nodes;
 }
 
-export default function Markdown({ text }: { text: string }) {
+function CodeBlock({ code, lang }: { code: string; lang: string }) {
+  const [copied, setCopied] = useState(false);
+  const label = (lang || 'code').toLowerCase();
+  const html = highlightCode(code, lang);
+
+  return (
+    <div className="code-block">
+      <div className="code-head">
+        <span className="code-lang">{label}</span>
+        <button
+          type="button"
+          className="code-copy"
+          onClick={async () => {
+            try {
+              await navigator.clipboard.writeText(code);
+              setCopied(true);
+              setTimeout(() => setCopied(false), 1600);
+            } catch {
+              /* clipboard blocked */
+            }
+          }}
+        >
+          {copied ? 'اتنسخ ✓' : 'نسخ'}
+        </button>
+      </div>
+      <pre>
+        <code className="hljs" dangerouslySetInnerHTML={{ __html: html }} />
+      </pre>
+    </div>
+  );
+}
+
+export default function Markdown({ text, id }: { text: string; id?: string }) {
   const lines = (text || '').replace(/\r/g, '').split('\n');
   const blocks: React.ReactNode[] = [];
   let i = 0;
@@ -83,19 +118,16 @@ export default function Markdown({ text }: { text: string }) {
   while (i < lines.length) {
     const line = lines[i];
 
-    if (/^```/.test(line.trim())) {
+    if (/^\s*```/.test(line)) {
+      const info = line.trim().replace(/^```/, '').trim();
       i += 1;
       const code: string[] = [];
-      while (i < lines.length && !/^```/.test(lines[i].trim())) {
+      while (i < lines.length && !/^\s*```/.test(lines[i])) {
         code.push(lines[i]);
         i += 1;
       }
       i += 1;
-      blocks.push(
-        <pre key={`p${key++}`}>
-          <code>{code.join('\n')}</code>
-        </pre>,
-      );
+      blocks.push(<CodeBlock key={`c${key++}`} code={code.join('\n')} lang={info} />);
       continue;
     }
 
@@ -103,11 +135,7 @@ export default function Markdown({ text }: { text: string }) {
     if (heading) {
       const level = Math.min(heading[1].length + 2, 5);
       blocks.push(
-        React.createElement(
-          `h${level}`,
-          { key: `h${key++}` },
-          renderInline(heading[2], `h${key}`),
-        ),
+        React.createElement(`h${level}`, { key: `h${key++}` }, renderInline(heading[2], `h${key}`)),
       );
       i += 1;
       continue;
@@ -158,7 +186,7 @@ export default function Markdown({ text }: { text: string }) {
     while (
       i < lines.length &&
       lines[i].trim() &&
-      !/^```/.test(lines[i].trim()) &&
+      !/^\s*```/.test(lines[i]) &&
       !/^(#{1,4})\s+/.test(lines[i]) &&
       !/^\s*([-*•])\s+/.test(lines[i]) &&
       !/^\s*\d+[.)]\s+/.test(lines[i]) &&
@@ -170,5 +198,9 @@ export default function Markdown({ text }: { text: string }) {
     blocks.push(<p key={`t${key++}`}>{renderInline(para.join('\n'), `t${key}`)}</p>);
   }
 
-  return <div className="md">{blocks}</div>;
+  return (
+    <div className="md" id={id}>
+      {blocks}
+    </div>
+  );
 }

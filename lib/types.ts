@@ -30,4 +30,5 @@ export type Conversation = {
 export type Prefs = {
   levelId: string;
   trackId: string | null;
+  mode?: 'study' | 'coding';
 };

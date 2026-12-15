@@ -1,4 +1,5 @@
 import { configSummary, modelReport, probe, resolveModels } from '@/lib/ai';
+import { singleUseIsStored } from '@/lib/invite';
 
 export const runtime = 'nodejs';
 export const maxDuration = 30;
@@ -29,6 +30,12 @@ export async function GET() {
     {
       app: 'RekoAi',
       ok: (live as any)?.ok === true,
+      invites: {
+        singleUseStored: singleUseIsStored(),
+        note: singleUseIsStored()
+          ? 'الرموز مرة واحدة بتتسجل في Upstash/Vercel KV.'
+          : 'الرموز مرة واحدة مضمونة على السيرفر الشغال بس. ضيف KV_REST_API_URL و KV_REST_API_TOKEN عشان تبقى مضمونة دايمًا.',
+      },
       config,
       models,
       live,

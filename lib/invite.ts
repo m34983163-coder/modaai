@@ -1,10 +1,11 @@
 export type CodeSpec = { code: string; unlimited: boolean; aliases?: string[] };
 
 const SPECS: CodeSpec[] = [
-  { code: 'ahmedmote', unlimited: false, aliases: ['ahmedmote'] },
-  { code: 'esam', unlimited: false },
-  { code: 'hasan', unlimited: false },
-  { code: 'yaser', unlimited: true, aliases: ['yasser'] },
+  { code: 'yaser12', unlimited: false },
+  { code: 'esam13', unlimited: false },
+  { code: 'mote14', unlimited: false },
+  { code: 'hasan15', unlimited: false },
+  { code: 'menna11', unlimited: true },
 ];
 
 function norm(value: string): string {

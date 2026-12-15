@@ -6,7 +6,7 @@ import { parseDataUrl, streamAnswer } from '@/lib/ai';
 export const runtime = 'nodejs';
 export const maxDuration = 60;
 
-const MODES: Mode[] = ['chat', 'summary', 'quiz', 'plan'];
+const MODES: Mode[] = ['chat', 'summary', 'quiz', 'plan', 'code'];
 
 export async function POST(req: Request) {
   try {
@@ -100,7 +100,7 @@ async function handle(req: Request) {
     messages,
     maxTokens: mode === 'chat' ? 2000 : 3200,
     signal,
-    speedFirst: mode === 'chat',
+    speedFirst: mode === 'chat' || mode === 'code',
   });
 
   return new Response(stream, {
