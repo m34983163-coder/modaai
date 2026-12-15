@@ -1,42 +1,38 @@
 import { cookies } from 'next/headers';
+import { after } from 'next/server';
 import { COOKIE_NAME, verifySession } from '@/lib/auth';
 import { buildSystemPrompt, sliceDoc, trimHistory, type ChatMsg, type Mode } from '@/lib/prompts';
-import { parseDataUrl, streamAnswer } from '@/lib/ai';
+import { parseDataUrl } from '@/lib/ai';
+import { JOB_BUDGET_MS, newJobId, runJob } from '@/lib/jobs';
+import { jobsArePersistent, jobStore } from '@/lib/store';
 
 export const runtime = 'nodejs';
+/** The answer keeps running after this response is sent, up to this ceiling. */
 export const maxDuration = 60;
 
 const MODES: Mode[] = ['chat', 'summary', 'quiz', 'plan', 'code'];
+
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } });
 
 export async function POST(req: Request) {
   try {
     return await handle(req);
   } catch (err: any) {
     const message = String(err?.message || err || 'unknown').slice(0, 240);
-    return new Response(JSON.stringify({ error: 'route', message }), {
-      status: 500,
-      headers: { 'Content-Type': 'application/json' },
-    });
+    return json({ error: 'route', message }, 500);
   }
 }
 
 async function handle(req: Request) {
   const jar = await cookies();
-  if (!verifySession(jar.get(COOKIE_NAME)?.value)) {
-    return new Response(JSON.stringify({ error: 'unauthorized' }), {
-      status: 401,
-      headers: { 'Content-Type': 'application/json' },
-    });
-  }
+  if (!verifySession(jar.get(COOKIE_NAME)?.value)) return json({ error: 'unauthorized' }, 401);
 
   let payload: any;
   try {
     payload = await req.json();
   } catch {
-    return new Response(JSON.stringify({ error: 'bad request' }), {
-      status: 400,
-      headers: { 'Content-Type': 'application/json' },
-    });
+    return json({ error: 'bad request' }, 400);
   }
 
   const rawMessages: ChatMsg[] = Array.isArray(payload?.messages)
@@ -52,7 +48,7 @@ async function handle(req: Request) {
   // Photos are downscaled in the browser; this is the server-side guard on
   // count and total size so a request can never exceed the platform limit.
   let imageBudget = 3_200_000;
-  const messages: ChatMsg[] = trimHistory(rawMessages, 6).map((m) => {
+  const messages: ChatMsg[] = trimHistory(rawMessages, 8).map((m) => {
     if (!m.images || !m.images.length) return m;
     const kept: string[] = [];
     for (const img of m.images.slice(0, 4)) {
@@ -64,23 +60,12 @@ async function handle(req: Request) {
     return { ...m, images: kept.length ? kept : undefined };
   });
 
-  if (!messages.length) {
-    return new Response(JSON.stringify({ error: 'no messages' }), {
-      status: 400,
-      headers: { 'Content-Type': 'application/json' },
-    });
-  }
-  if (!messages.length) {
-    return new Response(JSON.stringify({ error: 'no messages' }), {
-      status: 400,
-      headers: { 'Content-Type': 'application/json' },
-    });
-  }
+  if (!messages.length) return json({ error: 'no messages' }, 400);
 
   const mode: Mode = MODES.includes(payload?.mode) ? payload.mode : 'chat';
   const docName = typeof payload?.docName === 'string' && payload.docName ? payload.docName.slice(0, 120) : null;
   const docRaw = typeof payload?.docText === 'string' ? payload.docText : '';
-  const docText = docRaw ? sliceDoc(docRaw, mode === 'chat' ? 9000 : 24000) : null;
+  const docText = docRaw ? sliceDoc(docRaw, mode === 'chat' ? 14000 : 26000) : null;
 
   const system = buildSystemPrompt({
     levelId: payload?.levelId,
@@ -90,24 +75,32 @@ async function handle(req: Request) {
     mode,
   });
 
-  // Give up a little before the platform's 60s limit so the user gets a real
-  // message instead of a dead stream.
-  const anySignal = (AbortSignal as any).any;
-  const signal = anySignal ? anySignal([req.signal, AbortSignal.timeout(52000)]) : AbortSignal.timeout(52000);
-
-  const stream = streamAnswer({
+  const jobId = newJobId();
+  const input = {
     system,
     messages,
-    maxTokens: mode === 'chat' ? 2000 : 3200,
-    signal,
+    // A full answer, not a teaser: the budget is raised well past the old cap.
+    maxTokens: mode === 'chat' || mode === 'code' ? 4096 : 5120,
     speedFirst: mode === 'chat' || mode === 'code',
-  });
+  };
 
-  return new Response(stream, {
-    headers: {
-      'Content-Type': 'application/x-ndjson; charset=utf-8',
-      'Cache-Control': 'no-cache, no-transform',
-      'X-Accel-Buffering': 'no',
-    },
+  const store = jobStore();
+  await store.create(jobId).catch(() => {});
+  // Kept with the job so the answer can be picked up again if this run dies.
+  await store.setInput(jobId, input).catch(() => {});
+
+  const work = () => runJob(jobId, input).catch(() => {});
+  try {
+    // Keeps the function alive after the response, which is what makes the
+    // answer survive the browser closing.
+    after(work);
+  } catch {
+    void work();
+  }
+
+  return json({
+    jobId,
+    persistent: jobsArePersistent(),
+    budgetMs: JOB_BUDGET_MS,
   });
 }

@@ -131,6 +131,16 @@ export default function Markdown({ text, id }: { text: string; id?: string }) {
       continue;
     }
 
+    // Models often write a section title as a line of bold text on its own.
+    // Rendering it as a heading keeps the answer readable instead of a wall of
+    // paragraphs that all look the same.
+    const boldLine = /^\s*\*\*([^*]+?)\*\*\s*:?\s*$/.exec(line);
+    if (boldLine) {
+      blocks.push(<h4 key={`b${key++}`}>{renderInline(boldLine[1], `b${key}`)}</h4>);
+      i += 1;
+      continue;
+    }
+
     const heading = /^(#{1,4})\s+(.*)$/.exec(line);
     if (heading) {
       const level = Math.min(heading[1].length + 2, 5);

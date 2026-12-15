@@ -1,5 +1,7 @@
 import { configSummary, modelReport, probe, resolveModels } from '@/lib/ai';
 import { singleUseIsStored } from '@/lib/invite';
+import { JOB_BUDGET_MS } from '@/lib/jobs';
+import { JOB_TTL_SECONDS, jobsArePersistent } from '@/lib/store';
 
 export const runtime = 'nodejs';
 export const maxDuration = 30;
@@ -35,6 +37,14 @@ export async function GET() {
         note: singleUseIsStored()
           ? 'الرموز مرة واحدة بتتسجل في Upstash/Vercel KV.'
           : 'الرموز مرة واحدة مضمونة على السيرفر الشغال بس. ضيف KV_REST_API_URL و KV_REST_API_TOKEN عشان تبقى مضمونة دايمًا.',
+      },
+      jobs: {
+        persistent: jobsArePersistent(),
+        budgetSeconds: Math.round(JOB_BUDGET_MS / 1000),
+        ttlHours: Math.round(JOB_TTL_SECONDS / 3600),
+        note: jobsArePersistent()
+          ? 'الرد بيكمل في الخلفية وبيتحفظ في Upstash، فلو قفلت الموقع ورجعت هتلاقيه كمّل.'
+          : 'الرد بيكمل في الخلفية على السيرفر الشغال بس. ضيف KV_REST_API_URL و KV_REST_API_TOKEN عشان يكمل بعد أي إعادة تشغيل.',
       },
       config,
       models,

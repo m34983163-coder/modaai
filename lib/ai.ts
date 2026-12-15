@@ -1,7 +1,5 @@
 import type { ChatMsg } from './prompts';
 
-const enc = new TextEncoder();
-
 export type Provider = 'gemini' | 'anthropic';
 
 /** Key variable names an earlier version of this app (or a template) may have used. */
@@ -244,10 +242,6 @@ export function parseDataUrl(value: string): { mime: string; data: string } | nu
   return { mime: match[1].toLowerCase(), data };
 }
 
-function line(obj: Record<string, unknown>): Uint8Array {
-  return enc.encode(`${JSON.stringify(obj)}\n`);
-}
-
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 async function* sseLines(stream: ReadableStream<Uint8Array>): AsyncGenerator<string> {
@@ -343,8 +337,9 @@ async function* geminiDeltas(opts: {
   messages: ChatMsg[];
   maxTokens: number;
   signal?: AbortSignal;
-}): AsyncGenerator<string> {
-  const deadline = Date.now() + 44000;
+  deadline?: number;
+}): AsyncGenerator<Delta> {
+  const deadline = opts.deadline || Date.now() + 44000;
   let lastStatus = 0;
   let lastError = '';
   let sawBusy = false;
@@ -365,6 +360,7 @@ async function* geminiDeltas(opts: {
 
       if (res.ok && res.body) {
         let produced = false;
+        let finishReason = '';
         let streamError: any = null;
         try {
           for await (const payload of sseLines(res.body)) {
@@ -382,15 +378,20 @@ async function* geminiDeltas(opts: {
               for (const p of parts) {
                 if (typeof p?.text === 'string' && p.text) {
                   produced = true;
-                  yield p.text;
+                  yield { text: p.text };
                 }
               }
             }
+            const reason = data?.candidates?.[0]?.finishReason;
+            if (typeof reason === 'string' && reason) finishReason = reason;
           }
         } catch (err: any) {
           streamError = err;
         }
-        if (!streamError) return;
+        if (!streamError) {
+          if (finishReason) yield { finishReason };
+          return;
+        }
         if (produced) throw streamError;
         lastError = String(streamError?.message || streamError);
         lastStatus = 0;
@@ -426,11 +427,12 @@ async function* anthropicDeltas(opts: {
   messages: ChatMsg[];
   maxTokens: number;
   signal?: AbortSignal;
-}): AsyncGenerator<string> {
+}): AsyncGenerator<Delta> {
   let lastStatus = 0;
   let lastBody = '';
 
   for (const model of opts.models) {
+    let stopReason = '';
     const res = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
       headers: {
@@ -473,10 +475,14 @@ async function* anthropicDeltas(opts: {
         continue;
       }
       if (data?.type === 'content_block_delta' && typeof data?.delta?.text === 'string') {
-        yield data.delta.text;
+        yield { text: data.delta.text };
+      }
+      if (data?.type === 'message_delta' && typeof data?.delta?.stop_reason === 'string') {
+        stopReason = data.delta.stop_reason;
       }
       if (data?.type === 'error') throw new Error(describeError(500, JSON.stringify(data)));
     }
+    if (stopReason) yield { finishReason: stopReason };
     return;
   }
   throw new Error(describeError(lastStatus || 503, lastBody));
@@ -490,98 +496,81 @@ const DEMO_TEXT = [
   '**خلاصة سريعة**\nالمشتقة = الميل، ولو الميل موجب الدالة بتزيد. ',
 ];
 
-async function* demoDeltas(): AsyncGenerator<string> {
+async function* demoDeltas(): AsyncGenerator<Delta> {
   const delay = Number(process.env.REKOAI_DEMO_DELAY || 220);
   for (const chunk of DEMO_TEXT) {
     await new Promise((r) => setTimeout(r, delay));
-    yield chunk;
+    yield { text: chunk };
   }
+  yield { finishReason: 'STOP' };
 }
 
-export function streamAnswer(opts: {
+export type Delta = { text?: string; finishReason?: string };
+
+/**
+ * The single place an answer is produced. Used by the background job runner,
+ * which writes each delta to the job store so the answer keeps going even when
+ * the browser that asked for it is gone.
+ */
+export async function* answerDeltas(opts: {
   system: string;
   messages: ChatMsg[];
   maxTokens?: number;
   signal?: AbortSignal;
   speedFirst?: boolean;
-}): ReadableStream<Uint8Array> {
-  const maxTokens = opts.maxTokens || 2600;
+  deadline?: number;
+}): AsyncGenerator<Delta> {
+  const maxTokens = opts.maxTokens || 3600;
 
-  return new ReadableStream<Uint8Array>({
-    async start(controller) {
-      const send = (obj: Record<string, unknown>) => {
-        try {
-          controller.enqueue(line(obj));
-        } catch {
-          /* stream already closed */
-        }
-      };
+  if (process.env.REKOAI_DEMO_STREAM === '1') {
+    yield* demoDeltas();
+    return;
+  }
 
-      try {
-        if (process.env.REKOAI_DEMO_STREAM === '1') {
-          for await (const delta of demoDeltas()) send({ t: delta });
-          send({ d: 1 });
-          controller.close();
-          return;
-        }
+  const resolved = await resolveModels({ speedFirst: opts.speedFirst });
+  if (!resolved.provider) {
+    throw new Error(
+      'مفيش مفتاح للموديل على السيرفر. ضيف GEMINI_API_KEY في إعدادات Vercel (Settings ← Environment Variables) واعمل Redeploy.',
+    );
+  }
+  if (!resolved.models.length) {
+    throw new Error(resolved.error || 'مش لاقي موديل متاح للمفتاح ده دلوقتي.');
+  }
 
-        const resolved = await resolveModels({ speedFirst: opts.speedFirst });
-        if (!resolved.provider) {
-          send({ e: 'مفيش مفتاح للموديل على السيرفر. ضيف GEMINI_API_KEY في إعدادات Vercel (Settings ← Environment Variables) واعمل Redeploy.' });
-          send({ d: 1 });
-          controller.close();
-          return;
-        }
-        if (!resolved.models.length) {
-          send({ e: resolved.error || 'مش لاقي موديل متاح للمفتاح ده دلوقتي.' });
-          send({ d: 1 });
-          controller.close();
-          return;
-        }
+  const generator =
+    resolved.provider === 'gemini'
+      ? geminiDeltas({
+          key: geminiKey()?.value || '',
+          models: resolved.models,
+          system: opts.system,
+          messages: opts.messages,
+          maxTokens,
+          signal: opts.signal,
+          deadline: opts.deadline,
+        })
+      : anthropicDeltas({
+          key: anthropicKey()?.value || '',
+          models: resolved.models,
+          system: opts.system,
+          messages: opts.messages,
+          maxTokens,
+          signal: opts.signal,
+        });
 
-        const generator =
-          resolved.provider === 'gemini'
-            ? geminiDeltas({
-                key: geminiKey()?.value || '',
-                models: resolved.models,
-                system: opts.system,
-                messages: opts.messages,
-                maxTokens,
-                signal: opts.signal,
-              })
-            : anthropicDeltas({
-                key: anthropicKey()?.value || '',
-                models: resolved.models,
-                system: opts.system,
-                messages: opts.messages,
-                maxTokens,
-                signal: opts.signal,
-              });
+  let produced = false;
+  for await (const delta of generator) {
+    if (delta.text) produced = true;
+    yield delta;
+  }
+  if (!produced) throw new Error('الموديل رجع رد فاضي. جرّب تسأل تاني أو تقصّر السؤال.');
+}
 
-        let produced = false;
-        for await (const delta of generator) {
-          produced = true;
-          send({ t: delta });
-        }
-        if (!produced) send({ e: 'الموديل رجع رد فاضي. جرّب تسأل تاني أو تقصّر السؤال.' });
-        send({ d: 1 });
-      } catch (err: any) {
-        const name = String(err?.name || '');
-        const message =
-          name === 'TimeoutError' || name === 'AbortError'
-            ? 'الرد خد وقت أطول من المسموح. جرّب سؤال أقصر أو استنى شوية وجرّب تاني.'
-            : String(err?.message || err || 'خطأ غير معروف');
-        send({ e: message.slice(0, 300) });
-        send({ d: 1 });
-      } finally {
-        try {
-          controller.close();
-        } catch {
-          /* noop */
-        }
-      }
-    },
-  });
+export function readableError(err: any): string {
+  const name = String(err?.name || '');
+  if (name === 'TimeoutError' || name === 'AbortError') {
+    return 'الرد خد وقت أطول من المسموح. جرّب سؤال أقصر أو استنى شوية وجرّب تاني.';
+  }
+  return String(err?.message || err || 'خطأ غير معروف').slice(0, 300);
 }
 
 /** One tiny live call, used by /api/health so a screenshot names the real problem. */

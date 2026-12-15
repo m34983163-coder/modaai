@@ -6,6 +6,8 @@ export type Msg = {
   content: string;
   at: number;
   error?: boolean;
+  /** The answer stopped at the time limit and can be continued. */
+  partial?: boolean;
   /** Downscaled JPEG data URLs attached to this message. */
   images?: string[];
 };
@@ -16,6 +18,9 @@ export type Doc = {
   chars: number;
 };
 
+/** An answer still being written on the server. */
+export type PendingJob = { jobId: string; msgId: string; at: number };
+
 export type Conversation = {
   id: string;
   title: string;
@@ -25,6 +30,7 @@ export type Conversation = {
   messages: Msg[];
   createdAt: number;
   updatedAt: number;
+  pending?: PendingJob | null;
 };
 
 export type Prefs = {

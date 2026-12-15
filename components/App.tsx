@@ -26,6 +26,7 @@ import {
 } from './icons';
 
 const CONVOS_KEY = 'rekoai.convos.v1';
+const JOBS_KEY = 'rekoai.jobs.v1';
 const MAX_IMAGES = 4;
 const MAX_EDGE = 1600;
 const TARGET_CHARS = 700_000;
@@ -58,6 +59,43 @@ async function prepareImage(file: File): Promise<string> {
 const PREFS_KEY = 'rekoai.prefs.v1';
 
 const uid = () => Math.random().toString(36).slice(2, 9) + Date.now().toString(36).slice(-4);
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Answers are written on the server, so the browser only needs the job id to
+ * find one again. That id is kept outside the conversations snapshot so it is
+ * written the moment a message is sent, before anything else can be lost.
+ */
+type JobRecord = { convId: string; msgId: string; jobId: string; at: number };
+
+function readJobs(): JobRecord[] {
+  try {
+    const raw = localStorage.getItem(JOBS_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (r: any) => r && typeof r.jobId === 'string' && typeof r.msgId === 'string' && typeof r.convId === 'string',
+    );
+  } catch {
+    return [];
+  }
+}
+
+function writeJobs(list: JobRecord[]) {
+  try {
+    localStorage.setItem(JOBS_KEY, JSON.stringify(list.slice(-6)));
+  } catch {
+    /* storage full: the answer is still on the server */
+  }
+}
+
+function rememberJob(rec: JobRecord) {
+  writeJobs([...readJobs().filter((r) => r.jobId !== rec.jobId), rec]);
+}
+
+function forgetJob(jobId: string) {
+  writeJobs(readJobs().filter((r) => r.jobId !== jobId));
+}
 
 function makeConversation(levelId: string, trackId: string | null, doc: Doc | null): Conversation {
   const now = Date.now();
@@ -130,8 +168,6 @@ export default function App() {
   const [prefs, setPrefs] = useState<Prefs>({ levelId: 'g3', trackId: null, mode: 'study' });
   const [ready, setReady] = useState(false);
 
-  const [streaming, setStreaming] = useState(false);
-  const [thinking, setThinking] = useState(false);
   const [drawer, setDrawer] = useState(false);
   const [sheet, setSheet] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -144,13 +180,18 @@ export default function App() {
   const [copied, setCopied] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
 
-  const abortRef = useRef<AbortController | null>(null);
+  const cursorsRef = useRef<Map<string, number>>(new Map());
+  const pollsRef = useRef<Set<string>>(new Set());
+  const stopRef = useRef<Map<string, number>>(new Map());
+  const mountedRef = useRef(true);
   const threadRef = useRef<HTMLDivElement | null>(null);
   const stickRef = useRef(true);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const active = useMemo(() => convos.find((c) => c.id === activeId) || null, [convos, activeId]);
+  /** True while the open conversation has an answer being written on the server. */
+  const busy = !!active?.pending;
   const level = getLevel(active?.levelId || prefs.levelId);
   const track = getTrack(active?.trackId ?? prefs.trackId);
 
@@ -210,6 +251,51 @@ export default function App() {
     }, 350);
   }, [convos, prefs, ready]);
 
+  // Back from a closed tab, a locked phone or a reload: pick up any answer the
+  // server is still writing (or already finished) instead of losing it.
+  useEffect(() => {
+    if (!ready) return;
+    const recs = readJobs();
+    if (!recs.length) return;
+    const fresh = recs.filter((r) => Date.now() - r.at < 2 * 60 * 60 * 1000);
+    writeJobs(fresh);
+
+    const known = new Set(convos.map((c) => c.id));
+    const usable = fresh.filter((r) => known.has(r.convId));
+
+    if (usable.length) {
+      setConvos((prev) =>
+        prev.map((c) => {
+          const rec = usable.find((r) => r.convId === c.id);
+          if (!rec) return c;
+          const hasMsg = c.messages.some((m) => m.id === rec.msgId);
+          return {
+            ...c,
+            pending: { jobId: rec.jobId, msgId: rec.msgId, at: rec.at },
+            messages: hasMsg
+              ? c.messages.map((m) => (m.id === rec.msgId ? { ...m, content: '' } : m))
+              : [...c.messages, { id: rec.msgId, role: 'assistant' as const, content: '', at: rec.at }],
+          };
+        }),
+      );
+      for (const rec of usable) {
+        cursorsRef.current.set(rec.jobId, 0);
+        void pollJob(rec.convId, rec.jobId, rec.msgId);
+      }
+    }
+    for (const rec of fresh) {
+      if (!usable.includes(rec)) forgetJob(rec.jobId);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   useEffect(() => {
     let alive = true;
     fetch('/api/status')
@@ -227,7 +313,7 @@ export default function App() {
     const el = threadRef.current;
     if (!el || !stickRef.current) return;
     el.scrollTop = el.scrollHeight;
-  }, [active?.messages, thinking]);
+  }, [active?.messages, busy]);
 
   const onScroll = useCallback(() => {
     const el = threadRef.current;
@@ -260,19 +346,204 @@ export default function App() {
     return created;
   }, [active, prefs]);
 
-  const stop = useCallback(() => {
-    abortRef.current?.abort();
-    abortRef.current = null;
-    setStreaming(false);
-    setThinking(false);
+  const appendToMessage = useCallback((convId: string, msgId: string, delta: string) => {
+    if (!delta) return;
+    setConvos((prev) =>
+      prev.map((c) =>
+        c.id === convId
+          ? { ...c, messages: c.messages.map((m) => (m.id === msgId ? { ...m, content: m.content + delta } : m)) }
+          : c,
+      ),
+    );
   }, []);
 
-  const runTurn = useCallback(
-    async (conv: Conversation, userText: string, mode: Mode, images: string[] = []) => {
+  const settleJob = useCallback(
+    (convId: string, msgId: string, opts: { error?: string | null; partial?: boolean; empty?: string } = {}) => {
+      setConvos((prev) =>
+        prev.map((c) => {
+          if (c.id !== convId) return c;
+          return {
+            ...c,
+            pending: c.pending && c.pending.msgId === msgId ? null : c.pending,
+            messages: c.messages.map((m) => {
+              if (m.id !== msgId) return m;
+              if (opts.error) {
+                const had = !!m.content;
+                return {
+                  ...m,
+                  content: had ? `${m.content}\n\n_الرد اتوقف: ${opts.error}_` : opts.error,
+                  error: !had,
+                };
+              }
+              return { ...m, partial: !!opts.partial, content: m.content || opts.empty || '' };
+            }),
+            updatedAt: Date.now(),
+          };
+        }),
+      );
+    },
+    [],
+  );
+
+  /**
+   * Follows one background answer. Everything it needs is on the server, so
+   * this loop is also what runs after a reload, a locked phone or a dropped
+   * connection: it asks for the chunks written since the last cursor.
+   */
+  const pollJob = useCallback(
+    async (convId: string, jobId: string, msgId: string) => {
+      if (pollsRef.current.has(jobId)) return;
+      pollsRef.current.add(jobId);
+      let cursor = cursorsRef.current.get(jobId) ?? 0;
+      let lastProgress = Date.now();
+      let serverAt = Date.now();
+      let failures = 0;
+
+      try {
+        while (mountedRef.current) {
+          const stopAt = stopRef.current.get(jobId);
+          if (stopAt && Date.now() - stopAt > 9000) {
+            settleJob(convId, msgId, { empty: 'الرد اتوقف.' });
+            forgetJob(jobId);
+            return;
+          }
+
+          let res: Response | null = null;
+          try {
+            res = await fetch(`/api/job?id=${encodeURIComponent(jobId)}&cursor=${cursor}`, { cache: 'no-store' });
+          } catch {
+            res = null;
+          }
+
+          if (!res) {
+            failures += 1;
+            if (failures > 40) {
+              settleJob(convId, msgId, { error: 'النت قطع والرد مش راجع. جرّب تسأل تاني.' });
+              forgetJob(jobId);
+              return;
+            }
+            await sleep(1500);
+            continue;
+          }
+          failures = 0;
+
+          if (res.status === 401) {
+            router.refresh();
+            return;
+          }
+          if (res.status === 404) {
+            settleJob(convId, msgId, { error: 'الرد مش موجود على السيرفر دلوقتي. جرّب تسأل تاني.' });
+            forgetJob(jobId);
+            return;
+          }
+
+          const data: any = await res.json().catch(() => null);
+          if (!data) {
+            await sleep(900);
+            continue;
+          }
+
+          const chunks: string[] = Array.isArray(data.chunks) ? data.chunks : [];
+          if (chunks.length) {
+            cursor = Number(data.cursor) || cursor;
+            cursorsRef.current.set(jobId, cursor);
+            appendToMessage(convId, msgId, chunks.join(''));
+            lastProgress = Date.now();
+          }
+          if (typeof data.at === 'number' && data.at > serverAt) serverAt = data.at;
+
+          if (data.status === 'done') {
+            settleJob(convId, msgId, {
+              partial: !!data.partial,
+              empty: stopRef.current.has(jobId) ? 'الرد اتوقف.' : 'مفيش رد وصل. جرّب تسأل تاني.',
+            });
+            forgetJob(jobId);
+            return;
+          }
+          if (data.status === 'error') {
+            settleJob(convId, msgId, { error: String(data.error || 'حصلت مشكلة في الرد.') });
+            forgetJob(jobId);
+            return;
+          }
+
+          // The server refreshes its heartbeat while it works; if that stops,
+          // the instance running the answer is gone.
+          if (Date.now() - serverAt > 45000) {
+            settleJob(convId, msgId, { error: 'الرد اتقطع قبل ما يخلص. جرّب تسأل تاني.' });
+            forgetJob(jobId);
+            return;
+          }
+          if (Date.now() - lastProgress > 240000) {
+            settleJob(convId, msgId, { error: 'الرد خد وقت طويل جدًا. جرّب تسأل تاني.' });
+            forgetJob(jobId);
+            return;
+          }
+
+          await sleep(550);
+        }
+      } finally {
+        pollsRef.current.delete(jobId);
+        stopRef.current.delete(jobId);
+      }
+    },
+    [appendToMessage, router, settleJob],
+  );
+
+  const startJob = useCallback(
+    async (convId: string, botId: string, body: Record<string, unknown>) => {
+      let res: Response;
+      try {
+        res = await fetch('/api/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+      } catch {
+        settleJob(convId, botId, { error: 'الطلب مش وصل للسيرفر (شبكة أو حجب). اتأكد من النت وجرّب تاني.' });
+        return;
+      }
+
+      if (res.status === 401) {
+        router.refresh();
+        return;
+      }
+
+      const data: any = await res.json().catch(() => null);
+      if (!res.ok || !data?.jobId) {
+        const detail = data?.message || data?.error || `السيرفر رجّع خطأ ${res.status}`;
+        settleJob(convId, botId, { error: String(detail).slice(0, 220) });
+        return;
+      }
+
+      const jobId = String(data.jobId);
+      cursorsRef.current.set(jobId, 0);
+      rememberJob({ convId, msgId: botId, jobId, at: Date.now() });
+      setConvos((prev) =>
+        prev.map((c) => (c.id === convId ? { ...c, pending: { jobId, msgId: botId, at: Date.now() } } : c)),
+      );
+      void pollJob(convId, jobId, botId);
+    },
+    [pollJob, router, settleJob],
+  );
+
+  const stop = useCallback(() => {
+    const job = active?.pending;
+    if (!job) return;
+    stopRef.current.set(job.jobId, Date.now());
+    void fetch(`/api/job?id=${encodeURIComponent(job.jobId)}`, { method: 'POST' }).catch(() => {});
+  }, [active]);
+
+  const send = useCallback(
+    (text: string, mode: Mode = 'chat') => {
+      const value = text.trim();
+      const images = pending.map((p) => p.dataUrl);
+      if ((!value && !images.length) || busy) return;
+
+      const conv = ensureActive();
       const userMsg: Msg = {
         id: uid(),
         role: 'user',
-        content: userText,
+        content: value || 'اشرحلي اللي في الصورة دي.',
         at: Date.now(),
         images: images.length ? images : undefined,
       };
@@ -280,163 +551,67 @@ export default function App() {
       const botMsg: Msg = { id: botId, role: 'assistant', content: '', at: Date.now() };
 
       const isFirst = conv.messages.length === 0;
-      const title = isFirst ? userText.replace(/\s+/g, ' ').slice(0, 42) : conv.title;
+      const title = isFirst ? userMsg.content.replace(/\s+/g, ' ').slice(0, 42) : conv.title;
 
+      setDraft('');
+      setPending([]);
+      setNotice('');
+      stickRef.current = true;
       setConvos((prev) =>
         prev.map((c) =>
           c.id === conv.id ? { ...c, title, messages: [...c.messages, userMsg, botMsg], updatedAt: Date.now() } : c,
         ),
       );
 
-      setStreaming(true);
-      setThinking(true);
-      setNotice('');
-      stickRef.current = true;
-
-      const controller = new AbortController();
-      abortRef.current = controller;
-
+      const effective: Mode = prefs.mode === 'coding' ? 'code' : mode;
       const history = [...conv.messages, userMsg].map((m) => ({
         role: m.role,
         content: m.content,
         images: m.images,
       }));
 
-      try {
-        const res = await fetch('/api/chat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal: controller.signal,
-          body: JSON.stringify({
-            mode,
-            messages: history,
-            levelId: conv.levelId,
-            trackId: conv.trackId,
-            docName: conv.doc?.name ?? null,
-            docText: conv.doc?.text ?? null,
-          }),
-        });
-
-        if (res.status === 401) {
-          router.refresh();
-          return;
-        }
-        if (!res.ok) {
-          let detail = '';
-          try {
-            const raw = await res.text();
-            const parsed = JSON.parse(raw);
-            detail = parsed?.message || parsed?.error || raw.slice(0, 200);
-          } catch {
-            /* body was not json */
-          }
-          throw new Error(`السيرفر رجّع خطأ ${res.status}${detail ? ` — ${detail}` : ''}`);
-        }
-        if (!res.body) throw new Error('السيرفر رجّع رد فاضي');
-
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-        let gotText = false;
-
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          let nl = buffer.indexOf('\n');
-          while (nl >= 0) {
-            const raw = buffer.slice(0, nl).trim();
-            buffer = buffer.slice(nl + 1);
-            nl = buffer.indexOf('\n');
-            if (!raw) continue;
-            let evt: any;
-            try {
-              evt = JSON.parse(raw);
-            } catch {
-              continue;
-            }
-            if (typeof evt.t === 'string' && evt.t) {
-              if (!gotText) {
-                gotText = true;
-                setThinking(false);
-              }
-              appendDelta(conv.id, botId, evt.t);
-            } else if (typeof evt.e === 'string' && evt.e) {
-              setThinking(false);
-              setConvos((prev) =>
-                prev.map((c) =>
-                  c.id === conv.id
-                    ? {
-                        ...c,
-                        messages: c.messages.map((m) =>
-                          m.id === botId ? { ...m, content: m.content || evt.e, error: true } : m,
-                        ),
-                      }
-                    : c,
-                ),
-              );
-            }
-          }
-        }
-      } catch (err: any) {
-        const aborted = err?.name === 'AbortError';
-        setConvos((prev) =>
-          prev.map((c) =>
-            c.id === conv.id
-              ? {
-                  ...c,
-                  messages: c.messages.map((m) =>
-                    m.id === botId
-                      ? {
-                          ...m,
-                          content: m.content
-                            ? `${m.content}\n\n_الرد اتوقف._`
-                            : aborted
-                              ? '_وقفت الرد._'
-                              : err?.name === 'TypeError'
-                                ? 'الطلب مش وصل للسيرفر (شبكة أو حجب). اتأكد من النت وجرّب تاني.'
-                                : `مش قادر أكمل الرد: ${String(err?.message || err).slice(0, 220)}\n\n_لو المشكلة كررت، افتح /api/health وابعت صورة النتيجة._`,
-                          error: !m.content,
-                        }
-                      : m,
-                  ),
-                }
-              : c,
-          ),
-        );
-      } finally {
-        setStreaming(false);
-        setThinking(false);
-        abortRef.current = null;
-      }
+      void startJob(conv.id, botId, {
+        mode: effective,
+        messages: history,
+        levelId: conv.levelId,
+        trackId: conv.trackId,
+        docName: conv.doc?.name ?? null,
+        docText: conv.doc?.text ?? null,
+      });
     },
-    [appendDelta, router],
-  );
-
-  const send = useCallback(
-    (text: string, mode: Mode = 'chat') => {
-      const value = text.trim();
-      const images = pending.map((p) => p.dataUrl);
-      if ((!value && !images.length) || streaming) return;
-      const conv = ensureActive();
-      setDraft('');
-      setPending([]);
-      const effective: Mode = prefs.mode === 'coding' ? 'code' : mode;
-      void runTurn(conv, value || 'اشرحلي اللي في الصورة دي.', effective, images);
-    },
-    [ensureActive, pending, prefs.mode, runTurn, streaming],
+    [busy, ensureActive, pending, prefs.mode, startJob],
   );
 
   const regenerate = useCallback(() => {
-    if (!active || streaming) return;
+    if (!active || active.pending) return;
     const msgs = [...active.messages];
     while (msgs.length && msgs[msgs.length - 1].role === 'assistant') msgs.pop();
     const lastUser = msgs[msgs.length - 1];
     if (!lastUser || lastUser.role !== 'user') return;
-    const trimmed: Conversation = { ...active, messages: msgs.slice(0, -1) };
-    patchConv(active.id, { messages: msgs.slice(0, -1) });
-    void runTurn(trimmed, lastUser.content, 'chat', lastUser.images || []);
-  }, [active, patchConv, runTurn, streaming]);
+
+    const botId = uid();
+    const botMsg: Msg = { id: botId, role: 'assistant', content: '', at: Date.now() };
+    const kept = msgs.slice(0, -1);
+    stickRef.current = true;
+    setConvos((prev) =>
+      prev.map((c) =>
+        c.id === active.id ? { ...c, messages: [...kept, lastUser, botMsg], updatedAt: Date.now() } : c,
+      ),
+    );
+
+    void startJob(active.id, botId, {
+      mode: prefs.mode === 'coding' ? 'code' : 'chat',
+      messages: [...kept, lastUser].map((m) => ({ role: m.role, content: m.content, images: m.images })),
+      levelId: active.levelId,
+      trackId: active.trackId,
+      docName: active.doc?.name ?? null,
+      docText: active.doc?.text ?? null,
+    });
+  }, [active, prefs.mode, startJob]);
+
+  const continueAnswer = useCallback(() => {
+    send('كمّل الرد من حيث ما وقفت بالظبط، من غير ما تعيد أي حاجة اتقالت ومن غير مقدمة.');
+  }, [send]);
 
   const newChat = useCallback(() => {
     const doc = active?.doc ?? convos.find((c) => c.doc)?.doc ?? null;
@@ -475,7 +650,7 @@ export default function App() {
 
   const upload = useCallback(
     async (file: File) => {
-      if (uploading || streaming) return;
+      if (uploading || busy) return;
       if (file.size > 4.5 * 1024 * 1024) {
         setNotice('الملف كبير على الرفع (الحد ٤ ميجا). جرّب ملف أصغر.');
         return;
@@ -509,7 +684,7 @@ export default function App() {
         if (fileRef.current) fileRef.current.value = '';
       }
     },
-    [ensureActive, streaming, uploading],
+    [busy, ensureActive, uploading],
   );
 
   const doExport = useCallback(
@@ -537,7 +712,7 @@ export default function App() {
 
   const handleFiles = useCallback(
     async (files: File[]) => {
-      if (streaming) return;
+      if (busy) return;
       setNotice('');
       const images = files.filter((f) => f.type.startsWith('image/'));
       const docs = files.filter((f) => !f.type.startsWith('image/'));
@@ -570,7 +745,7 @@ export default function App() {
         void upload(docs[0]);
       }
     },
-    [pending.length, streaming, upload],
+    [busy, pending.length, upload],
   );
 
   const copy = useCallback(async (text: string, id: string) => {
@@ -732,8 +907,9 @@ export default function App() {
         <div className="thread" ref={threadRef} onScroll={onScroll}>
           {messages.length === 0 ? (
             <div className="empty">
+              <div className="empty-aura" aria-hidden="true" />
               <div className="empty-mark">
-                <Logo size={58} />
+                <Logo size={64} />
               </div>
               <h2>
                 أهلاً بيك في <span className="grad-text">RekoAi</span>
@@ -747,62 +923,82 @@ export default function App() {
                 {cards.map((card) => (
                   <button key={card.title} className="card" onClick={() => send(card.body, card.mode as Mode)}>
                     <span className="card-icon">{iconFor(card.icon)}</span>
-                    <span className="card-title">{card.title}</span>
-                    <span className="card-body">{card.body}</span>
+                    <span className="card-text">
+                      <span className="card-title">{card.title}</span>
+                      <span className="card-body">{card.body}</span>
+                    </span>
                   </button>
                 ))}
               </div>
+              <p className="empty-foot">الرد بيكمل لو خرجت من الموقع ورجعت تاني، وتلاقيه مستنيك زي ما هو.</p>
             </div>
           ) : (
             <div className="msgs">
-              {messages.map((msg, index) =>
-                msg.role === 'user' ? (
-                  <div key={msg.id} className="row user-row">
-                    <div className="bubble user-bubble">
-                      {msg.images && msg.images.length ? (
-                        <div className={`bubble-thumbs ${msg.images.length > 1 ? 'multi' : ''}`}>
-                          {msg.images.map((src, i) => (
-                            <img key={`${msg.id}-${i}`} src={src} alt="" />
-                          ))}
-                        </div>
-                      ) : null}
-                      {msg.content ? <span className="bubble-text">{msg.content}</span> : null}
+              {messages.map((msg, index) => {
+                const working = !!active?.pending && active.pending.msgId === msg.id;
+                const last = index === messages.length - 1;
+                if (msg.role === 'user') {
+                  return (
+                    <div key={msg.id} className="row user-row">
+                      <div className="bubble user-bubble">
+                        {msg.images && msg.images.length ? (
+                          <div className={`bubble-thumbs ${msg.images.length > 1 ? 'multi' : ''}`}>
+                            {msg.images.map((src, i) => (
+                              <img key={`${msg.id}-${i}`} src={src} alt="" />
+                            ))}
+                          </div>
+                        ) : null}
+                        {msg.content ? <span className="bubble-text">{msg.content}</span> : null}
+                      </div>
                     </div>
-                  </div>
-                ) : (
+                  );
+                }
+                return (
                   <div key={msg.id} className="row bot-row">
                     <span className="avatar">
-                      <Logo size={28} />
+                      <Logo size={30} />
                     </span>
                     <div className="bot-body">
                       {msg.content ? (
                         <Markdown text={msg.content} id={`md-${msg.id}`} />
-                      ) : thinking ? (
+                      ) : (
                         <div className="thinking">
                           <span className="thinking-name">RekoAi</span>
-                          <span className="thinking-verb">يفكر</span>
+                          <span className="thinking-verb">{working ? 'بيكتب' : '…'}</span>
                           <span className="dots">
                             <i />
                             <i />
                             <i />
                           </span>
                         </div>
-                      ) : (
-                        <div className="thinking">
-                          <span className="thinking-verb">…</span>
-                        </div>
                       )}
 
-                      {msg.content && !streaming ? (
+                      {working && msg.content ? (
+                        <div className="streaming-foot">
+                          <span className="dots">
+                            <i />
+                            <i />
+                            <i />
+                          </span>
+                          <span>بيكتب… كمّل عادي، الرد مش هيقف لو قفلت الصفحة.</span>
+                        </div>
+                      ) : null}
+
+                      {msg.content && !working ? (
                         <div className="msg-actions">
                           <button className="mini-btn" onClick={() => copy(msg.content, msg.id)}>
                             {copied === msg.id ? <CheckIcon width={15} height={15} /> : <CopyIcon width={15} height={15} />}
                             {copied === msg.id ? 'اتنسخ' : 'نسخ'}
                           </button>
-                          {index === messages.length - 1 ? (
+                          {last ? (
                             <button className="mini-btn" onClick={regenerate}>
                               <RefreshIcon width={15} height={15} />
                               إعادة التوليد
+                            </button>
+                          ) : null}
+                          {msg.partial && last ? (
+                            <button className="mini-btn accent" onClick={continueAnswer}>
+                              كمّل الرد
                             </button>
                           ) : null}
                           <button
@@ -823,8 +1019,8 @@ export default function App() {
                       ) : null}
                     </div>
                   </div>
-                ),
-              )}
+                );
+              })}
             </div>
           )}
         </div>
@@ -893,7 +1089,7 @@ export default function App() {
               <button
                 key={chip.label}
                 className="chip-btn"
-                disabled={streaming}
+                disabled={busy}
                 onClick={() => send(chip.text, chip.mode as Mode)}
               >
                 {chip.label}
@@ -924,7 +1120,7 @@ export default function App() {
               type="button"
               className="icon-btn attach"
               onClick={() => fileRef.current?.click()}
-              disabled={uploading || streaming}
+              disabled={uploading || busy}
               aria-label="ارفع مستند"
             >
               {uploading ? <span className="spinner" /> : <ClipIcon />}
@@ -949,7 +1145,7 @@ export default function App() {
               }}
             />
 
-            {streaming ? (
+            {busy ? (
               <button type="button" className="send stop" onClick={stop} aria-label="وقف">
                 <StopIcon />
               </button>

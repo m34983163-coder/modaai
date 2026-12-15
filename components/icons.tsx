@@ -100,30 +100,8 @@ export const BookIcon = (p: SVGProps<SVGSVGElement>) => (
 
 export function Logo({ size = 34 }: { size?: number }) {
   return (
-    <span className="logo-mark" style={{ width: size, height: size, borderRadius: size * 0.32 }}>
-      <svg width={size * 0.84} height={size * 0.84} viewBox="0 0 64 64" aria-hidden="true">
-        <circle cx="17" cy="22.5" r="7.2" fill="#1B1730" />
-        <circle cx="47" cy="22.5" r="7.2" fill="#1B1730" />
-        <circle cx="17" cy="22.5" r="3" fill="#B7AED4" />
-        <circle cx="47" cy="22.5" r="3" fill="#B7AED4" />
-        <ellipse cx="32" cy="36.5" rx="19" ry="16.2" fill="#F3EFFA" />
-        <path d="M32 20.5h3.2l-1 8.4h-4.4z" fill="#1B1730" />
-        <path d="M12.8 33.4c4.2-6.8 34.2-6.8 38.4 0-4.2 6.6-34.2 6.6-38.4 0z" fill="#1B1730" />
-        <circle cx="23.4" cy="32.6" r="3.3" fill="#F3EFFA" />
-        <circle cx="23.7" cy="32.9" r="1.7" fill="#1B1730" />
-        <circle cx="40.6" cy="32.6" r="3.3" fill="#F3EFFA" />
-        <circle cx="40.3" cy="32.9" r="1.7" fill="#1B1730" />
-        <ellipse cx="32" cy="46" rx="9.2" ry="6.6" fill="#FFFFFF" />
-        <path d="M32 43.1l3 3h-6z" fill="#1B1730" />
-        <path d="M32 46.2v1.5" stroke="#1B1730" strokeWidth="1.5" strokeLinecap="round" />
-        <path
-          d="M31.4 47.7c-.9 1-2.2 1-3 0M32.6 47.7c.9 1 2.2 1 3 0"
-          stroke="#1B1730"
-          strokeWidth="1.3"
-          strokeLinecap="round"
-          fill="none"
-        />
-      </svg>
+    <span className="logo-mark" style={{ width: size, height: size, borderRadius: size * 0.3 }}>
+      <img src="/icon-192.png" alt="" width={size} height={size} draggable={false} />
     </span>
   );
 }

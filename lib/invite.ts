@@ -1,3 +1,5 @@
+import { kvConfig, kvPipeline, kvReady } from './kv';
+
 export type CodeSpec = { code: string; unlimited: boolean; aliases?: string[] };
 
 const SPECS: CodeSpec[] = [
@@ -22,14 +24,8 @@ export function findSpec(input: string): CodeSpec | null {
   return null;
 }
 
-function kv(): { url: string; token: string } | null {
-  const url = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
-  const token = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
-  return url && token ? { url: url.replace(/\/$/, ''), token } : null;
-}
-
 export function singleUseIsStored(): boolean {
-  return !!kv();
+  return kvReady();
 }
 
 const memory = new Map<string, number>();
@@ -39,16 +35,13 @@ export type ClaimResult = 'ok' | 'used';
 export async function claimCode(spec: CodeSpec): Promise<ClaimResult> {
   if (spec.unlimited) return 'ok';
   const key = `rekoai:invite:${spec.code}`;
-  const store = kv();
+  const store = kvConfig();
   if (store) {
     try {
-      const res = await fetch(`${store.url}/set/${encodeURIComponent(key)}/1?nx=true`, {
-        headers: { Authorization: `Bearer ${store.token}` },
-        cache: 'no-store',
-      });
-      const data: any = await res.json().catch(() => ({}));
-      if (res.ok && (data?.result === 'OK' || data?.result === 1)) return 'ok';
-      if (res.ok) return 'used';
+      // SET ... NX is atomic: the first claim wins, every later one sees "used".
+      const [result] = await kvPipeline(store, [['SET', key, '1', 'NX']]);
+      if (result === 'OK') return 'ok';
+      if (result == null) return 'used';
     } catch {
       // fall through to the in-memory guard
     }
