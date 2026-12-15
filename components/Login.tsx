@@ -3,6 +3,7 @@
 import { useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { Logo, SparkIcon } from './icons';
+import SupportCard from './SupportCard';
 
 export default function Login() {
   const router = useRouter();
@@ -89,6 +90,9 @@ export default function Login() {
         </ul>
       </section>
       <p className="login-foot">الدخول برمز دعوة بس. لو الرمز ضاع، اطلبه من صاحب الدعوة.</p>
+      <div className="login-support">
+        <SupportCard />
+      </div>
     </main>
   );
 }

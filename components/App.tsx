@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Markdown from './Markdown';
+import SupportCard from './SupportCard';
 import LevelSheet from './LevelSheet';
 import { getLevel, getTrack } from '@/lib/curriculum';
 import type { Conversation, Doc, Msg, Prefs } from '@/lib/types';
@@ -879,6 +880,7 @@ export default function App() {
           {singleUseStored === false ? (
             <p className="side-note warn">الرموز مرة واحدة على السيرفر الشغال بس لحد ما يتضاف التخزين</p>
           ) : null}
+          <SupportCard compact />
           <button className="logout" onClick={logout}>
             خروج
           </button>
@@ -960,7 +962,7 @@ export default function App() {
                     </span>
                     <div className="bot-body">
                       {msg.content ? (
-                        <Markdown text={msg.content} id={`md-${msg.id}`} />
+                        <Markdown text={msg.content} id={`md-${msg.id}`} live={working && last} />
                       ) : (
                         <div className="thinking">
                           <span className="thinking-name">RekoAi</span>

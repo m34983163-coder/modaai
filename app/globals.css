@@ -102,11 +102,15 @@ input, textarea { font-family: inherit; }
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
+  justify-content: flex-start;
   gap: 18px;
   padding: 28px 18px calc(28px + env(safe-area-inset-bottom));
   position: relative;
-  overflow: hidden;
+  /* The login page can be taller than a small phone once the support card is
+     on it. Auto margins keep it centred when there is room and let it scroll
+     from the top when there is not, instead of clipping the card. */
+  overflow-x: hidden;
+  overflow-y: auto;
   background:
     radial-gradient(1100px 620px at 78% -12%, rgba(139, 123, 255, 0.18), transparent 62%),
     radial-gradient(900px 520px at 8% 112%, rgba(53, 214, 196, 0.13), transparent 60%),
@@ -125,6 +129,7 @@ input, textarea { font-family: inherit; }
 
 .login-card {
   position: relative;
+  margin-top: auto;
   width: 100%;
   max-width: 400px;
   padding: 36px 26px 26px;
@@ -192,6 +197,90 @@ input, textarea { font-family: inherit; }
 .login-points svg { color: var(--teal); flex: 0 0 auto; }
 
 .login-foot { margin: 0; color: var(--muted-2); font-size: 12px; text-align: center; max-width: 340px; }
+
+/* ==========================================================================
+   Support card — الدعم والتواصل
+   ========================================================================== */
+.login-support { width: 100%; max-width: 400px; margin: 0 0 auto; }
+
+@media (max-height: 820px) {
+  .login { gap: 14px; padding-top: 18px; padding-bottom: calc(18px + env(safe-area-inset-bottom)); }
+  .login-card { padding: 24px 22px 20px; }
+  .login-support .support { padding: 11px 12px; }
+  .login-support .support-credit { font-size: 12.5px; }
+  .login-support .support-phone,
+  .login-support .support-wa { height: 34px; }
+}
+
+.support {
+  padding: 13px 14px;
+  border-radius: 16px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.05), rgba(255, 255, 255, 0.018));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+.support.compact { padding: 11px 12px; border-radius: 14px; margin-top: 2px; }
+
+.support-head { display: flex; align-items: center; gap: 7px; margin-bottom: 5px; }
+.support-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--teal);
+  box-shadow: 0 0 8px rgba(53, 214, 196, 0.7);
+  flex: 0 0 auto;
+}
+.support-title { font-size: 11.5px; letter-spacing: 0.3px; color: #9aa3bd; }
+
+.support-credit {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: #efe9dd;
+  direction: ltr;
+  text-align: right;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.support.compact .support-credit { font-size: 12.5px; }
+
+.support-rows { display: flex; align-items: center; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+.support-phone,
+.support-wa {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  font-weight: 500;
+  text-decoration: none;
+  transition: transform 0.12s, background 0.15s, filter 0.15s;
+}
+.support-phone {
+  color: #cfd4e4;
+  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+}
+.support-phone span { direction: ltr; font-family: var(--mono); font-size: 12px; letter-spacing: 0.3px; }
+.support-phone:hover { background: rgba(255, 255, 255, 0.1); color: #fff; }
+.support-wa {
+  color: #fff;
+  background: linear-gradient(180deg, #2ad06a, #128c7e);
+  box-shadow: 0 8px 18px -10px rgba(37, 211, 102, 0.85);
+}
+.support-wa:hover { filter: brightness(1.07); }
+.support-phone:active,
+.support-wa:active { transform: scale(0.97); }
+
+@media (max-width: 380px) {
+  .support-rows { gap: 6px; }
+  .support-phone,
+  .support-wa { padding: 0 10px; font-size: 12px; }
+  .support-phone span { font-size: 11.5px; }
+}
 
 /* ==========================================================================
    Shell
@@ -811,8 +900,8 @@ input, textarea { font-family: inherit; }
 .code-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  justify-content: flex-start;
+  gap: 9px;
   padding: 8px 12px;
   background: rgba(255, 255, 255, 0.04);
   border-bottom: 1px solid rgba(255, 255, 255, 0.07);
@@ -846,6 +935,68 @@ input, textarea { font-family: inherit; }
   transition: background 0.15s, color 0.15s;
 }
 .code-copy:hover { background: rgba(255, 255, 255, 0.1); color: #fff; }
+
+/* The file a code block turns into: name in the header, download next to نسخ */
+.code-file {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: #7d86a0;
+  direction: ltr;
+  max-width: 46%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.code-tools {
+  margin-inline-start: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+.code-dl {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid rgba(53, 214, 196, 0.35);
+  background: rgba(53, 214, 196, 0.12);
+  color: #7ff0e0;
+  font-size: 11.5px;
+  padding: 3px 10px;
+  border-radius: 8px;
+  transition: background 0.15s, color 0.15s;
+}
+.code-dl:hover { background: rgba(53, 214, 196, 0.22); color: #fff; }
+.code-dl svg { flex: 0 0 auto; }
+
+/* One tap for an answer that came back as several files */
+.dl-all {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 2px 0 12px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px dashed rgba(53, 214, 196, 0.4);
+  background: rgba(53, 214, 196, 0.07);
+}
+.dl-all-text { font-size: 12.5px; color: #a9f3e8; }
+.dl-all-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  border-radius: 10px;
+  padding: 8px 14px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #06201d;
+  background: linear-gradient(180deg, #4fe6d4, #22b8a8);
+  box-shadow: 0 8px 20px -10px rgba(53, 214, 196, 0.8);
+  flex: 0 0 auto;
+}
+.dl-all-btn:active { transform: scale(0.98); }
 .code-block pre {
   margin: 0;
   padding: 14px 14px 16px;
@@ -923,7 +1074,9 @@ input, textarea { font-family: inherit; }
   list-style-position: inside;
 }
 .export-doc .export-body li { margin-bottom: 5px; padding-inline-start: 4px; }
-.export-doc .code-copy { display: none; }
+.export-doc .code-copy,
+.export-doc .code-dl,
+.export-doc .dl-all { display: none; }
 .export-doc .plain-list { list-style: none; padding: 0; margin: 0 0 12px; }
 .export-doc .plain-list > li { margin-bottom: 6px; padding-inline-start: 0; }
 .export-doc .li-mark { color: #6f5cf0; font-weight: 700; margin-inline-end: 8px; }

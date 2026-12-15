@@ -2,6 +2,13 @@
 
 import React, { useState } from 'react';
 import { highlightCode } from '@/lib/highlight';
+import {
+  downloadAll,
+  downloadFile,
+  inferFileName,
+  uniqueName,
+  type CodeFile,
+} from '@/lib/codefiles';
 
 const MATH_CHARS =
   'A-Za-z0-9\u00B2\u00B3\u207F\u2070-\u2079\u2080-\u2089\u2032\u03C0\u221A\u2211\u222B\u221E\'()\\[\\].,\\s=+\\-\u00D7\u00F7*/^<>\u2264\u2265\u00B7';
@@ -65,30 +72,80 @@ function renderInline(text: string, keyBase: string): React.ReactNode[] {
   return nodes;
 }
 
-function CodeBlock({ code, lang }: { code: string; lang: string }) {
+function DownloadIcon() {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M12 3.5v11" />
+      <path d="M7.5 10.5 12 15l4.5-4.5" />
+      <path d="M4.5 19.5h15" />
+    </svg>
+  );
+}
+
+function CodeBlock({
+  code,
+  lang,
+  name,
+  live,
+}: {
+  code: string;
+  lang: string;
+  name: string;
+  live?: boolean;
+}) {
   const [copied, setCopied] = useState(false);
-  const label = (lang || 'code').toLowerCase();
+  const [saved, setSaved] = useState(false);
+  const label = (lang || 'code').toLowerCase().split(/[\s:={]/)[0] || 'code';
   const html = highlightCode(code, lang);
 
   return (
     <div className="code-block">
       <div className="code-head">
         <span className="code-lang">{label}</span>
-        <button
-          type="button"
-          className="code-copy"
-          onClick={async () => {
-            try {
-              await navigator.clipboard.writeText(code);
-              setCopied(true);
-              setTimeout(() => setCopied(false), 1600);
-            } catch {
-              /* clipboard blocked */
-            }
-          }}
-        >
-          {copied ? 'اتنسخ ✓' : 'نسخ'}
-        </button>
+        <span className="code-file" dir="ltr">
+          {name}
+        </span>
+        <span className="code-tools">
+          {live ? null : (
+            <button
+              type="button"
+              className="code-dl"
+              onClick={() => {
+                downloadFile({ name, content: code });
+                setSaved(true);
+                setTimeout(() => setSaved(false), 1800);
+              }}
+            >
+              <DownloadIcon />
+              {saved ? 'اتنزّل' : 'تنزيل'}
+            </button>
+          )}
+          <button
+            type="button"
+            className="code-copy"
+            onClick={async () => {
+              try {
+                await navigator.clipboard.writeText(code);
+                setCopied(true);
+                setTimeout(() => setCopied(false), 1600);
+              } catch {
+                /* clipboard blocked */
+              }
+            }}
+          >
+            {copied ? 'اتنسخ ✓' : 'نسخ'}
+          </button>
+        </span>
       </div>
       <pre>
         <code className="hljs" dangerouslySetInnerHTML={{ __html: html }} />
@@ -97,9 +154,20 @@ function CodeBlock({ code, lang }: { code: string; lang: string }) {
   );
 }
 
-export default function Markdown({ text, id }: { text: string; id?: string }) {
+export default function Markdown({
+  text,
+  id,
+  live,
+}: {
+  text: string;
+  id?: string;
+  /** The answer is still streaming: files are not complete yet. */
+  live?: boolean;
+}) {
   const lines = (text || '').replace(/\r/g, '').split('\n');
   const blocks: React.ReactNode[] = [];
+  const files: CodeFile[] = [];
+  const usedNames = new Set<string>();
   let i = 0;
   let key = 0;
 
@@ -126,8 +194,16 @@ export default function Markdown({ text, id }: { text: string; id?: string }) {
         code.push(lines[i]);
         i += 1;
       }
+      // No closing fence yet: the block is still being written, so it is not a
+      // file the user can take away, and it stays out of the zip.
+      const closed = i < lines.length;
       i += 1;
-      blocks.push(<CodeBlock key={`c${key++}`} code={code.join('\n')} lang={info} />);
+      const content = code.join('\n');
+      const name = uniqueName(inferFileName(info, content, info), usedNames);
+      if (closed) files.push({ name, content });
+      blocks.push(
+        <CodeBlock key={`c${key++}`} code={content} lang={info} name={name} live={live || !closed} />,
+      );
       continue;
     }
 
@@ -208,9 +284,22 @@ export default function Markdown({ text, id }: { text: string; id?: string }) {
     blocks.push(<p key={`t${key++}`}>{renderInline(para.join('\n'), `t${key}`)}</p>);
   }
 
+  const many = files.length > 1;
+
   return (
     <div className="md" id={id}>
       {blocks}
+      {many ? (
+        <div className="dl-all">
+          <span className="dl-all-text">
+            {files.length === 2 ? 'ملفين جاهزين للتنزيل' : `${files.length} ملفات جاهزة للتنزيل`}
+          </span>
+          <button type="button" className="dl-all-btn" onClick={() => downloadAll(files)}>
+            <DownloadIcon />
+            تنزيل الكل
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }
