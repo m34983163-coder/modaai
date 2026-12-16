@@ -92,16 +92,26 @@ function DownloadIcon() {
   );
 }
 
+function PlayIcon() {
+  return (
+    <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M8 5.2c0-.9 1-1.5 1.8-1l9 6.8c.6.5.6 1.5 0 2l-9 6.8c-.8.5-1.8-.1-1.8-1z" />
+    </svg>
+  );
+}
+
 function CodeBlock({
   code,
   lang,
   name,
   live,
+  onPreview,
 }: {
   code: string;
   lang: string;
   name: string;
   live?: boolean;
+  onPreview?: () => void;
 }) {
   const [copied, setCopied] = useState(false);
   const [saved, setSaved] = useState(false);
@@ -116,6 +126,12 @@ function CodeBlock({
           {name}
         </span>
         <span className="code-tools">
+          {onPreview && !live ? (
+            <button type="button" className="code-run" onClick={onPreview}>
+              <PlayIcon />
+              معاينة
+            </button>
+          ) : null}
           {live ? null : (
             <button
               type="button"
@@ -158,11 +174,14 @@ export default function Markdown({
   text,
   id,
   live,
+  onPreview,
 }: {
   text: string;
   id?: string;
   /** The answer is still streaming: files are not complete yet. */
   live?: boolean;
+  /** Opens the in-app preview for a web file (html/css/js). */
+  onPreview?: (files: CodeFile[], name: string) => void;
 }) {
   const lines = (text || '').replace(/\r/g, '').split('\n');
   const blocks: React.ReactNode[] = [];
@@ -201,8 +220,18 @@ export default function Markdown({
       const content = code.join('\n');
       const name = uniqueName(inferFileName(info, content, info), usedNames);
       if (closed) files.push({ name, content });
+      const isHtml = /\.html?$/i.test(name);
       blocks.push(
-        <CodeBlock key={`c${key++}`} code={content} lang={info} name={name} live={live || !closed} />,
+        <CodeBlock
+          key={`c${key++}`}
+          code={content}
+          lang={info}
+          name={name}
+          live={live || !closed}
+          onPreview={
+            onPreview && isHtml && closed ? () => onPreview(files, name) : undefined
+          }
+        />,
       );
       continue;
     }
@@ -294,10 +323,18 @@ export default function Markdown({
           <span className="dl-all-text">
             {files.length === 2 ? 'ملفين جاهزين للتنزيل' : `${files.length} ملفات جاهزة للتنزيل`}
           </span>
-          <button type="button" className="dl-all-btn" onClick={() => downloadAll(files)}>
-            <DownloadIcon />
-            تنزيل الكل
-          </button>
+          <span className="dl-all-actions">
+            {onPreview && files.some((file) => /\.html?$/i.test(file.name)) ? (
+              <button type="button" className="dl-all-run" onClick={() => onPreview(files, '')}>
+                <PlayIcon />
+                معاينة
+              </button>
+            ) : null}
+            <button type="button" className="dl-all-btn" onClick={() => downloadAll(files)}>
+              <DownloadIcon />
+              تنزيل الكل
+            </button>
+          </span>
         </div>
       ) : null}
     </div>

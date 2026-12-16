@@ -37,6 +37,7 @@ const OWNED = new Set([
   "app/api/invite/route.ts",
   "app/api/job/route.ts",
   "app/api/status/route.ts",
+  "app/api/unlock/route.ts",
   "app/apple-icon.png",
   "app/favicon.ico",
   "app/globals.css",
@@ -48,6 +49,7 @@ const OWNED = new Set([
   "components/LevelSheet.tsx",
   "components/Login.tsx",
   "components/Markdown.tsx",
+  "components/PreviewModal.tsx",
   "components/SupportCard.tsx",
   "components/icons.tsx",
   "lib/ai.ts",
@@ -59,9 +61,11 @@ const OWNED = new Set([
   "lib/invite.ts",
   "lib/jobs.ts",
   "lib/kv.ts",
+  "lib/preview.ts",
   "lib/prompts.ts",
   "lib/store.ts",
   "lib/types.ts",
+  "lib/unlock.ts",
   "lib/zip.ts",
   "next-env.d.ts",
   "next.config.mjs",
@@ -74,7 +78,7 @@ const OWNED = new Set([
   "public/icon-96.png",
   "scripts/clean.mjs",
   "tsconfig.json",
-  "vercel.json"
+  "vercel.json",
 ]);
 
 /** Known leftovers from older versions, including files outside the source folders. */

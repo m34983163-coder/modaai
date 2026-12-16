@@ -4,6 +4,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Markdown from './Markdown';
 import SupportCard from './SupportCard';
+import PreviewModal from './PreviewModal';
+import type { CodeFile } from '@/lib/codefiles';
 import LevelSheet from './LevelSheet';
 import { getLevel, getTrack } from '@/lib/curriculum';
 import type { Conversation, Doc, Msg, Prefs } from '@/lib/types';
@@ -14,6 +16,7 @@ import {
   ChevronIcon,
   ClipIcon,
   CopyIcon,
+  LockIcon,
   Logo,
   MenuIcon,
   PencilIcon,
@@ -174,8 +177,21 @@ export default function App() {
   const [uploading, setUploading] = useState(false);
   const [pending, setPending] = useState<PendingImage[]>([]);
   const [exporting, setExporting] = useState<string | null>(null);
+  const [preview, setPreview] = useState<{ files: CodeFile[]; name: string } | null>(null);
+  const [unlocked, setUnlocked] = useState(false);
+  const [unlockChecked, setUnlockChecked] = useState(false);
+  const [gateOpen, setGateOpen] = useState(false);
+  const [gatePass, setGatePass] = useState('');
+  const [gateError, setGateError] = useState('');
+  const [gateBusy, setGateBusy] = useState(false);
   const [singleUseStored, setSingleUseStored] = useState<boolean | null>(null);
-  const [notice, setNotice] = useState('');
+  const [notice, setNoticeText] = useState('');
+  const [noticeOk, setNoticeOk] = useState(false);
+  /** Same call shape as a state setter, plus an optional success tone. */
+  const setNotice = useCallback((text: string, tone: 'warn' | 'ok' = 'warn') => {
+    setNoticeText(text);
+    setNoticeOk(tone === 'ok');
+  }, []);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const [copied, setCopied] = useState<string | null>(null);
@@ -509,6 +525,19 @@ export default function App() {
         return;
       }
 
+      if (res.status === 403) {
+        const blocked: any = await res.json().catch(() => null);
+        if (blocked?.error === 'locked') {
+          setUnlocked(false);
+          setPrefs((p) => ({ ...p, mode: 'study' }));
+          setGatePass('');
+          setGateError('');
+          setGateOpen(true);
+          settleJob(convId, botId, { error: 'وضع البرمجة مقفول. افتحه بكلمة السر الأول.' });
+          return;
+        }
+      }
+
       const data: any = await res.json().catch(() => null);
       if (!res.ok || !data?.jobId) {
         const detail = data?.message || data?.error || `السيرفر رجّع خطأ ${res.status}`;
@@ -764,6 +793,74 @@ export default function App() {
     router.refresh();
   }, [router]);
 
+  // Coding mode lives behind a password the server checks; ask the server
+  // whether this browser still holds the unlock cookie.
+  useEffect(() => {
+    let alive = true;
+    fetch('/api/unlock', { cache: 'no-store' })
+      .then((res) => res.json())
+      .then((data) => {
+        if (alive) setUnlocked(!!data?.unlocked);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (alive) setUnlockChecked(true);
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // Saved prefs can say "coding" while the cookie has expired: fall back.
+  useEffect(() => {
+    if (unlockChecked && !unlocked && prefs.mode === 'coding') {
+      setPrefs((p) => ({ ...p, mode: 'study' }));
+    }
+  }, [unlockChecked, unlocked, prefs.mode]);
+
+  const unlockCoding = useCallback(
+    async (event: React.FormEvent) => {
+      event.preventDefault();
+      if (gateBusy) return;
+      const pass = gatePass.trim();
+      if (!pass) {
+        setGateError('اكتب كلمة السر الأول.');
+        return;
+      }
+      setGateBusy(true);
+      setGateError('');
+      try {
+        const res = await fetch('/api/unlock', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password: pass }),
+        });
+        const data: any = await res.json().catch(() => null);
+        if (res.ok && data?.ok) {
+          setUnlocked(true);
+          setGateOpen(false);
+          setGatePass('');
+          setPrefs((p) => ({ ...p, mode: 'coding' }));
+          setNotice('اتفتح وضع البرمجة.', 'ok');
+        } else {
+          setGateError(String(data?.message || 'كلمة السر مش صح. جرّب تاني.'));
+        }
+      } catch {
+        setGateError('مش عارف أوصل للسيرفر. جرّب تاني.');
+      } finally {
+        setGateBusy(false);
+      }
+    },
+    [gateBusy, gatePass],
+  );
+
+  const lockCoding = useCallback(async () => {
+    await fetch('/api/unlock', { method: 'DELETE' }).catch(() => {});
+    setUnlocked(false);
+    setPrefs((p) => ({ ...p, mode: 'study' }));
+    setNotice('اتقفل وضع البرمجة. هتحتاج كلمة السر تاني.', 'ok');
+  }, []);
+
   const messages = active?.messages ?? [];
   const coding = prefs.mode === 'coding';
   const cards = coding ? CODING_CARDS : active?.doc ? DOC_CARDS : FREE_CARDS;
@@ -962,7 +1059,12 @@ export default function App() {
                     </span>
                     <div className="bot-body">
                       {msg.content ? (
-                        <Markdown text={msg.content} id={`md-${msg.id}`} live={working && last} />
+                        <Markdown
+                          text={msg.content}
+                          id={`md-${msg.id}`}
+                          live={working && last}
+                          onPreview={(files, name) => setPreview({ files, name })}
+                        />
                       ) : (
                         <div className="thinking">
                           <span className="thinking-name">RekoAi</span>
@@ -1029,7 +1131,7 @@ export default function App() {
 
         <div className="composer-wrap">
           {notice ? (
-            <div className="notice">
+            <div className={`notice ${noticeOk ? 'ok' : ''}`}>
               <span>{notice}</span>
               <button className="mini-btn" onClick={() => setNotice('')} aria-label="إغلاق">
                 <XIcon width={14} height={14} />
@@ -1062,10 +1164,25 @@ export default function App() {
             <button
               type="button"
               className={coding ? 'on' : ''}
-              onClick={() => setPrefs((p) => ({ ...p, mode: 'coding' }))}
+              onClick={() => {
+                if (coding) return;
+                if (unlocked) {
+                  setPrefs((p) => ({ ...p, mode: 'coding' }));
+                } else {
+                  setGatePass('');
+                  setGateError('');
+                  setGateOpen(true);
+                }
+              }}
             >
               برمجة
             </button>
+            {coding && unlocked ? (
+              <button type="button" className="lock-pill" onClick={lockCoding}>
+                <LockIcon width={12} height={12} />
+                اقفل
+              </button>
+            ) : null}
           </div>
 
           {pending.length ? (
@@ -1176,6 +1293,55 @@ export default function App() {
           if (active) patchConv(active.id, { levelId: nextLevel, trackId: nextTrack });
         }}
       />
+
+      {preview ? (
+        <PreviewModal
+          files={preview.files}
+          startName={preview.name}
+          onClose={() => setPreview(null)}
+        />
+      ) : null}
+
+      {gateOpen ? (
+        <div className="gate" role="dialog" aria-modal="true" aria-label="فتح وضع البرمجة">
+          <form className="gate-card" onSubmit={unlockCoding}>
+            <div className="gate-head">
+              <span className="gate-lock" aria-hidden="true">
+                <LockIcon width={16} height={16} />
+              </span>
+              <div>
+                <h3>وضع البرمجة</h3>
+                <p className="gate-sub">اكتب كلمة السر عشان تفتح وضع البرمجة.</p>
+              </div>
+            </div>
+            <input
+              className="gate-input"
+              type="password"
+              value={gatePass}
+              onChange={(e) => {
+                setGatePass(e.target.value);
+                if (gateError) setGateError('');
+              }}
+              placeholder="كلمة السر"
+              dir="ltr"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              autoFocus
+              disabled={gateBusy}
+            />
+            {gateError ? <p className="gate-error">{gateError}</p> : null}
+            <div className="gate-actions">
+              <button type="button" className="mini-btn" onClick={() => setGateOpen(false)} disabled={gateBusy}>
+                إلغاء
+              </button>
+              <button type="submit" className="gate-btn" disabled={gateBusy}>
+                {gateBusy ? 'بيتحقق…' : 'فتح'}
+              </button>
+            </div>
+          </form>
+        </div>
+      ) : null}
     </div>
   );
 }

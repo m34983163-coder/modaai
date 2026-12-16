@@ -711,6 +711,11 @@ input, textarea { font-family: inherit; }
   line-height: 1.65;
   animation: rise 0.24s var(--ease) both;
 }
+.notice.ok {
+  background: rgba(53, 214, 196, 0.09);
+  border-color: rgba(53, 214, 196, 0.3);
+  color: #a9f3e8;
+}
 
 .doc-pill {
   display: inline-flex;
@@ -969,6 +974,16 @@ input, textarea { font-family: inherit; }
 .code-dl:hover { background: rgba(53, 214, 196, 0.22); color: #fff; }
 .code-dl svg { flex: 0 0 auto; }
 
+/* On a phone the header has three controls plus the file name: drop the
+   language chip so the name is not squeezed to "ind…". */
+@media (max-width: 430px) {
+  .code-head .code-lang { display: none; }
+  .code-dl,
+  .code-copy,
+  .code-run { padding: 3px 8px; font-size: 11px; gap: 4px; }
+  .code-file { max-width: 56%; }
+}
+
 /* One tap for an answer that came back as several files */
 .dl-all {
   display: flex;
@@ -997,6 +1012,196 @@ input, textarea { font-family: inherit; }
   flex: 0 0 auto;
 }
 .dl-all-btn:active { transform: scale(0.98); }
+
+/* Preview button on a web file, and next to تنزيل الكل */
+.code-run {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid rgba(139, 123, 255, 0.4);
+  background: rgba(139, 123, 255, 0.16);
+  color: #cfc6ff;
+  font-size: 11.5px;
+  padding: 3px 10px;
+  border-radius: 8px;
+  transition: background 0.15s, color 0.15s;
+}
+.code-run:hover { background: rgba(139, 123, 255, 0.28); color: #fff; }
+.code-run svg { flex: 0 0 auto; }
+
+.dl-all-actions { display: inline-flex; align-items: center; gap: 8px; flex: 0 0 auto; }
+.dl-all-run {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(139, 123, 255, 0.45);
+  background: rgba(139, 123, 255, 0.18);
+  color: #d6cfff;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.dl-all-run:hover { background: rgba(139, 123, 255, 0.3); color: #fff; }
+
+/* Lock pill inside the mode switch */
+.mode-switch button.lock-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: #f0b37e;
+  padding: 5px 12px;
+}
+.mode-switch button.lock-pill:hover { background: rgba(240, 179, 126, 0.14); color: #ffd2a6; }
+
+/* ==========================================================================
+   Coding-mode password gate
+   ========================================================================== */
+.gate {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(4, 5, 10, 0.72);
+  backdrop-filter: blur(6px);
+}
+.gate-card {
+  width: 100%;
+  max-width: 380px;
+  padding: 20px;
+  border-radius: 20px;
+  border: 1px solid var(--line);
+  background: linear-gradient(180deg, #16141f, #0d0e14);
+  box-shadow: 0 40px 90px -40px #000;
+}
+.gate-head { display: flex; align-items: flex-start; gap: 11px; margin-bottom: 16px; }
+.gate-lock {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 11px;
+  color: #f0b37e;
+  background: rgba(240, 179, 126, 0.13);
+  border: 1px solid rgba(240, 179, 126, 0.28);
+  flex: 0 0 auto;
+}
+.gate-head h3 { margin: 0; font-size: 16px; font-weight: 600; color: var(--text); }
+.gate-sub { margin: 3px 0 0; font-size: 12.5px; color: var(--muted); line-height: 1.6; }
+.gate-input {
+  width: 100%;
+  height: 48px;
+  padding: 0 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text);
+  font-size: 15px;
+  letter-spacing: 1px;
+}
+.gate-input:focus { outline: none; border-color: rgba(139, 123, 255, 0.6); }
+.gate-error { margin: 9px 0 0; font-size: 12.5px; color: #ff9cac; }
+.gate-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.gate-btn {
+  border: 0;
+  border-radius: 11px;
+  padding: 9px 20px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #fff;
+  background: linear-gradient(180deg, #8b7bff, #5b4bd6);
+  box-shadow: 0 10px 22px -12px rgba(139, 123, 255, 0.9);
+}
+.gate-btn:disabled { opacity: 0.6; }
+
+/* ==========================================================================
+   In-app file preview
+   ========================================================================== */
+.preview-sheet {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  background: #07070c;
+  padding-bottom: env(safe-area-inset-bottom);
+}
+.preview-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line);
+  background: #0b0c12;
+  flex: 0 0 auto;
+}
+.preview-tag {
+  font-size: 11.5px;
+  color: #cfc6ff;
+  border: 1px solid rgba(139, 123, 255, 0.4);
+  background: rgba(139, 123, 255, 0.16);
+  border-radius: 8px;
+  padding: 3px 9px;
+}
+.preview-name {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: #9aa3bd;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+.preview-close {
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text);
+  font-size: 12.5px;
+  padding: 7px 14px;
+  border-radius: 10px;
+  flex: 0 0 auto;
+}
+.preview-close:hover { background: rgba(255, 255, 255, 0.12); }
+.preview-stage { flex: 1; min-height: 0; background: #ffffff; }
+.preview-frame { display: block; width: 100%; height: 100%; border: 0; background: #ffffff; }
+.preview-error {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  background: #2a1220;
+  border-top: 1px solid rgba(255, 156, 172, 0.35);
+  color: #ffd3da;
+  font-size: 12.5px;
+}
+.preview-error-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.preview-error-title { font-size: 12.5px; color: #ffd3da; }
+.preview-error-detail {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: #e8a6b3;
+  opacity: 0.85;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.preview-error button {
+  border: 1px solid rgba(255, 156, 172, 0.4);
+  background: rgba(255, 156, 172, 0.14);
+  color: #ffd3da;
+  border-radius: 9px;
+  padding: 6px 12px;
+  font-size: 12px;
+  flex: 0 0 auto;
+}
 .code-block pre {
   margin: 0;
   padding: 14px 14px 16px;
