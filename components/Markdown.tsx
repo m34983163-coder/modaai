@@ -9,6 +9,7 @@ import {
   uniqueName,
   type CodeFile,
 } from '@/lib/codefiles';
+import { extractDataFiles } from '@/lib/datafiles';
 
 const MATH_CHARS =
   'A-Za-z0-9\u00B2\u00B3\u207F\u2070-\u2079\u2080-\u2089\u2032\u03C0\u221A\u2211\u222B\u221E\'()\\[\\].,\\s=+\\-\u00D7\u00F7*/^<>\u2264\u2265\u00B7';
@@ -36,9 +37,53 @@ function plainNodes(text: string, keyBase: string): React.ReactNode[] {
   return out;
 }
 
-function renderInline(text: string, keyBase: string): React.ReactNode[] {
+type InlineCtx = {
+  /** Files pulled out of data: URIs in the answer, indexed by `reko-file:N`. */
+  dataFiles: CodeFile[];
+  onPreview?: (files: CodeFile[], name: string) => void;
+  live?: boolean;
+};
+
+/**
+ * A file the answer tried to hand over as a data: URI. It is shown as a file
+ * with the same تنزيل / معاينة buttons a code block gets, so the student never
+ * sees a wall of base64.
+ */
+function FileChip({ file, ctx }: { file: CodeFile; ctx: InlineCtx }) {
+  const isHtml = /\.html?$/i.test(file.name);
+  return (
+    <span className="file-chip">
+      <span className="file-chip-name" dir="ltr">
+        {file.name}
+      </span>
+      {ctx.live ? (
+        <span className="file-chip-note">بيتجهّز…</span>
+      ) : (
+        <>
+          <button type="button" className="code-dl" onClick={() => downloadFile(file)}>
+            <DownloadIcon />
+            تنزيل
+          </button>
+          {ctx.onPreview && isHtml ? (
+            <button
+              type="button"
+              className="code-run"
+              onClick={() => ctx.onPreview?.(ctx.dataFiles, file.name)}
+            >
+              <PlayIcon />
+              معاينة
+            </button>
+          ) : null}
+        </>
+      )}
+    </span>
+  );
+}
+
+function renderInline(text: string, keyBase: string, ctx?: InlineCtx): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
-  const pattern = /(\*\*[^*]+\*\*|__[^_]+__|`[^`]+`|\[[^\]]+\]\((?:https?:\/\/[^)\s]+)\)|\*[^*\n]+\*)/g;
+  const pattern =
+    /(\*\*[^*]+\*\*|__[^_]+__|`[^`]+`|\[[^\]]+\]\((?:https?:\/\/[^)\s]+|reko-file:\d+)\)|\*[^*\n]+\*)/g;
   let last = 0;
   let match: RegExpExecArray | null;
   let i = 0;
@@ -51,15 +96,25 @@ function renderInline(text: string, keyBase: string): React.ReactNode[] {
     } else if (token.startsWith('`')) {
       nodes.push(<code key={key}>{token.slice(1, -1)}</code>);
     } else if (token.startsWith('[')) {
-      const m = /^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/.exec(token);
-      if (m) {
-        nodes.push(
-          <a key={key} href={m[2]} target="_blank" rel="noreferrer noopener">
-            {m[1]}
-          </a>,
-        );
+      const fileRef = /^\[([^\]]+)\]\(reko-file:(\d+)\)$/.exec(token);
+      const file = fileRef && ctx ? ctx.dataFiles[Number(fileRef[2])] : undefined;
+      if (fileRef && ctx) {
+        if (file) {
+          nodes.push(<FileChip key={key} file={file} ctx={ctx} />);
+        } else {
+          nodes.push(...plainNodes(fileRef[1], `${keyBase}-t${i}`));
+        }
       } else {
-        nodes.push(...plainNodes(token, `${keyBase}-t${i}`));
+        const m = /^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/.exec(token);
+        if (m) {
+          nodes.push(
+            <a key={key} href={m[2]} target="_blank" rel="noreferrer noopener">
+              {m[1]}
+            </a>,
+          );
+        } else {
+          nodes.push(...plainNodes(token, `${keyBase}-t${i}`));
+        }
       }
     } else if (token.startsWith('*')) {
       nodes.push(<em key={key}>{token.slice(1, -1)}</em>);
@@ -183,10 +238,16 @@ export default function Markdown({
   /** Opens the in-app preview for a web file (html/css/js). */
   onPreview?: (files: CodeFile[], name: string) => void;
 }) {
-  const lines = (text || '').replace(/\r/g, '').split('\n');
+  const extracted = extractDataFiles(text || '');
+  const lines = extracted.text.replace(/\r/g, '').split('\n');
   const blocks: React.ReactNode[] = [];
   const files: CodeFile[] = [];
   const usedNames = new Set<string>();
+  const dataFiles: CodeFile[] = extracted.files.map((file) => ({
+    ...file,
+    name: uniqueName(file.name, usedNames),
+  }));
+  const ctx: InlineCtx = { dataFiles, onPreview, live };
   let i = 0;
   let key = 0;
 
@@ -197,7 +258,7 @@ export default function Markdown({
       React.createElement(
         Tag,
         { key: `l${key++}` },
-        items.map((item, idx) => <li key={`${key}-${idx}`}>{renderInline(item, `${key}-${idx}`)}</li>),
+        items.map((item, idx) => <li key={`${key}-${idx}`}>{renderInline(item, `${key}-${idx}`, ctx)}</li>),
       ),
     );
   };
@@ -241,7 +302,7 @@ export default function Markdown({
     // paragraphs that all look the same.
     const boldLine = /^\s*\*\*([^*]+?)\*\*\s*:?\s*$/.exec(line);
     if (boldLine) {
-      blocks.push(<h4 key={`b${key++}`}>{renderInline(boldLine[1], `b${key}`)}</h4>);
+      blocks.push(<h4 key={`b${key++}`}>{renderInline(boldLine[1], `b${key}`, ctx)}</h4>);
       i += 1;
       continue;
     }
@@ -250,7 +311,7 @@ export default function Markdown({
     if (heading) {
       const level = Math.min(heading[1].length + 2, 5);
       blocks.push(
-        React.createElement(`h${level}`, { key: `h${key++}` }, renderInline(heading[2], `h${key}`)),
+        React.createElement(`h${level}`, { key: `h${key++}` }, renderInline(heading[2], `h${key}`, ctx)),
       );
       i += 1;
       continue;
@@ -282,7 +343,7 @@ export default function Markdown({
         quote.push(lines[i].replace(/^\s*>\s?/, ''));
         i += 1;
       }
-      blocks.push(<blockquote key={`q${key++}`}>{renderInline(quote.join(' '), `q${key}`)}</blockquote>);
+      blocks.push(<blockquote key={`q${key++}`}>{renderInline(quote.join(' '), `q${key}`, ctx)}</blockquote>);
       continue;
     }
 
@@ -310,9 +371,10 @@ export default function Markdown({
       para.push(lines[i]);
       i += 1;
     }
-    blocks.push(<p key={`t${key++}`}>{renderInline(para.join('\n'), `t${key}`)}</p>);
+    blocks.push(<p key={`t${key++}`}>{renderInline(para.join('\n'), `t${key}`, ctx)}</p>);
   }
 
+  files.push(...dataFiles);
   const many = files.length > 1;
 
   return (

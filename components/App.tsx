@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Markdown from './Markdown';
 import SupportCard from './SupportCard';
+import { VERSION_TEXT } from '@/lib/version';
 import PreviewModal from './PreviewModal';
 import type { CodeFile } from '@/lib/codefiles';
 import LevelSheet from './LevelSheet';
@@ -978,6 +979,9 @@ export default function App() {
             <p className="side-note warn">الرموز مرة واحدة على السيرفر الشغال بس لحد ما يتضاف التخزين</p>
           ) : null}
           <SupportCard compact />
+          <p className="app-version" title="لو الأرقام دي مختلفة عن اللي في التقرير، الصفحة عندك نسخة قديمة">
+            {VERSION_TEXT}
+          </p>
           <button className="logout" onClick={logout}>
             خروج
           </button>

@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from 'next';
 import './globals.css';
+import { APP_VERSION } from '@/lib/version';
 
 export const metadata: Metadata = {
   title: 'RekoAi — مساعدك الدراسي',
@@ -13,6 +14,7 @@ export const metadata: Metadata = {
     ],
     apple: [{ url: '/apple-icon.png', sizes: '180x180', type: 'image/png' }],
   },
+  other: { 'rekoai-version': APP_VERSION },
   appleWebApp: {
     capable: true,
     title: 'RekoAi',
@@ -37,6 +39,14 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         <link
           href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@300;400;500;600;700&display=swap"
           rel="stylesheet"
+        />
+        <script
+          // A phone that once had a service worker can keep serving an old
+          // build forever; there is none in this app, so drop any leftover.
+          dangerouslySetInnerHTML={{
+            __html:
+              "if('serviceWorker' in navigator){navigator.serviceWorker.getRegistrations().then(function(r){r.forEach(function(x){x.unregister()})}).catch(function(){})}",
+          }}
         />
       </head>
       <body>{children}</body>

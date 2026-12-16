@@ -1,6 +1,7 @@
 import { configSummary, modelReport, probe, resolveModels } from '@/lib/ai';
 import { singleUseIsStored } from '@/lib/invite';
 import { JOB_BUDGET_MS } from '@/lib/jobs';
+import { APP_VERSION } from '@/lib/version';
 import { JOB_TTL_SECONDS, jobsArePersistent } from '@/lib/store';
 
 export const runtime = 'nodejs';
@@ -31,6 +32,7 @@ export async function GET() {
   return Response.json(
     {
       app: 'RekoAi',
+      version: APP_VERSION,
       ok: (live as any)?.ok === true,
       invites: {
         singleUseStored: singleUseIsStored(),
