@@ -65,10 +65,11 @@ async function handle(req: Request) {
 
   const mode: Mode = MODES.includes(payload?.mode) ? payload.mode : 'chat';
 
-  // Coding mode is behind the password: the cookie is set by /api/unlock after
-  // the server checks it, so a client cannot just send mode: 'code'.
+  // Coding mode is the premium feature: the cookie is set by /api/unlock after
+  // the server checks the activation code, so a client cannot just send
+  // mode: 'code'.
   if (mode === 'code' && !verifyUnlock(jar.get(UNLOCK_COOKIE)?.value)) {
-    return json({ error: 'locked', message: 'وضع البرمجة مقفول. افتحه بكلمة السر الأول.' }, 403);
+    return json({ error: 'locked', message: 'وضع البرمجة مقفول. افتحه بكود التفعيل الأول.' }, 403);
   }
   const docName = typeof payload?.docName === 'string' && payload.docName ? payload.docName.slice(0, 120) : null;
   const docRaw = typeof payload?.docText === 'string' ? payload.docText : '';

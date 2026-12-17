@@ -24,11 +24,11 @@ export async function POST(req: Request) {
   }
 
   if (!password) {
-    return json({ ok: false, error: 'empty', message: 'اكتب كلمة السر الأول.' }, 400);
+    return json({ ok: false, error: 'empty', message: 'اكتب كود التفعيل الأول.' }, 400);
   }
 
   if (!checkPassword(password)) {
-    return json({ ok: false, error: 'wrong', message: 'كلمة السر مش صح. جرّب تاني.' }, 401);
+    return json({ ok: false, error: 'wrong', message: 'الكود مش صح. جرّب تاني.' }, 401);
   }
 
   const res = json({ ok: true, maxAge: UNLOCK_MAX_AGE });

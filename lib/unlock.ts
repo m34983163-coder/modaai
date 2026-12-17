@@ -1,9 +1,11 @@
 import crypto from 'crypto';
 
 /**
- * The coding mode lock. The password is checked on the server and remembered in
- * a signed http-only cookie, so the browser can never just flip a flag to get
- * into coding mode, and /api/chat refuses a coding request without it.
+ * The premium coding-mode lock. The activation code is checked on the server and
+ * remembered in a signed http-only cookie, so the browser can never just flip a
+ * flag to get into coding mode, and /api/chat refuses a coding request without
+ * it. The interface calls it «كود التفعيل»; the value is the same secret as
+ * before (CODING_PASSWORD, or coding2010 when it is not set).
  */
 
 export const UNLOCK_COOKIE = 'rekoai_coding';

@@ -4,29 +4,39 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Markdown from './Markdown';
 import SupportCard from './SupportCard';
-import { VERSION_TEXT } from '@/lib/version';
+import { APP_VERSION, BUILD_DATE } from '@/lib/version';
 import PreviewModal from './PreviewModal';
 import type { CodeFile } from '@/lib/codefiles';
 import LevelSheet from './LevelSheet';
-import { getLevel, getTrack } from '@/lib/curriculum';
+import Home from './Home';
+import { LEVELS, TRACKS, getLevel, getTrack } from '@/lib/curriculum';
+import { PREFS_KEY, readProfile, writeProfile, type Profile } from '@/lib/profile';
 import type { Conversation, Doc, Msg, Prefs } from '@/lib/types';
 import { exportImage, exportPdf } from '@/lib/export';
 import {
+  ArrowIcon,
   BookIcon,
+  ChatIcon,
   CheckIcon,
   ChevronIcon,
   ClipIcon,
   CopyIcon,
+  CrownIcon,
+  DocIcon,
+  GearIcon,
+  HomeIcon,
   LockIcon,
   Logo,
   MenuIcon,
+  OpenBookIcon,
   PencilIcon,
+  PlaneIcon,
   PlusIcon,
   RefreshIcon,
-  SendIcon,
   SparkIcon,
   StopIcon,
   TrashIcon,
+  UploadIcon,
   XIcon,
 } from './icons';
 
@@ -61,7 +71,6 @@ async function prepareImage(file: File): Promise<string> {
   }
   return dataUrl;
 }
-const PREFS_KEY = 'rekoai.prefs.v1';
 
 const uid = () => Math.random().toString(36).slice(2, 9) + Date.now().toString(36).slice(-4);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -157,6 +166,9 @@ const CHIPS_DOC = [
 
 type Mode = 'chat' | 'summary' | 'quiz' | 'plan' | 'code';
 
+/** The app is four screens behind one bottom bar, plus the open chat itself. */
+type Tab = 'home' | 'chats' | 'library' | 'settings' | 'chat';
+
 function dayGroup(ts: number): string {
   const now = new Date();
   const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
@@ -197,6 +209,11 @@ export default function App() {
   const [renameValue, setRenameValue] = useState('');
   const [copied, setCopied] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
+  const [tab, setTab] = useState<Tab>('home');
+  /** Name, age and school year from signup; kept on this device only. */
+  const [profile, setProfile] = useState<Profile | null>(null);
+  const [edit, setEdit] = useState({ name: '', age: '', levelId: '', trackId: '' });
+  const [profMsg, setProfMsg] = useState('');
 
   const cursorsRef = useRef<Map<string, number>>(new Map());
   const pollsRef = useRef<Set<string>>(new Set());
@@ -251,6 +268,23 @@ export default function App() {
     }
     setReady(true);
   }, []);
+
+  useEffect(() => {
+    setProfile(readProfile());
+  }, []);
+
+  // The settings form starts from what signup saved, falling back to the level
+  // the app is actually using.
+  useEffect(() => {
+    if (!profile) return;
+    setEdit({
+      name: profile.name || '',
+      age: profile.age ? String(profile.age) : '',
+      levelId: profile.levelId || prefs.levelId,
+      trackId: profile.trackId || prefs.trackId || '',
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [profile]);
 
   useEffect(() => {
     if (!ready) return;
@@ -534,7 +568,7 @@ export default function App() {
           setGatePass('');
           setGateError('');
           setGateOpen(true);
-          settleJob(convId, botId, { error: 'وضع البرمجة مقفول. افتحه بكلمة السر الأول.' });
+          settleJob(convId, botId, { error: 'وضع البرمجة مقفول. افتحه بكود التفعيل الأول.' });
           return;
         }
       }
@@ -570,6 +604,7 @@ export default function App() {
       const images = pending.map((p) => p.dataUrl);
       if ((!value && !images.length) || busy) return;
 
+      setTab('chat');
       const conv = ensureActive();
       const userMsg: Msg = {
         id: uid(),
@@ -651,6 +686,7 @@ export default function App() {
     setActiveId(created.id);
     setDrawer(false);
     setDraft('');
+    setTab('chat');
   }, [active, convos, prefs]);
 
   const deleteChat = useCallback(
@@ -684,8 +720,11 @@ export default function App() {
       if (uploading || busy) return;
       if (file.size > 4.5 * 1024 * 1024) {
         setNotice('الملف كبير على الرفع (الحد ٤ ميجا). جرّب ملف أصغر.');
+        setTab('chat');
         return;
       }
+      // The progress and any error show above the composer, so go there first.
+      setTab('chat');
       setUploading(true);
       setNotice('');
       try {
@@ -708,6 +747,7 @@ export default function App() {
         setConvos((prev) =>
           prev.map((c) => (c.id === conv.id ? { ...c, doc, messages: [...c.messages, note], updatedAt: Date.now() } : c)),
         );
+        setTab('chat');
       } catch {
         setNotice('الرفع فشل. جرّب تاني.');
       } finally {
@@ -825,7 +865,7 @@ export default function App() {
       if (gateBusy) return;
       const pass = gatePass.trim();
       if (!pass) {
-        setGateError('اكتب كلمة السر الأول.');
+        setGateError('اكتب كود التفعيل الأول.');
         return;
       }
       setGateBusy(true);
@@ -842,9 +882,10 @@ export default function App() {
           setGateOpen(false);
           setGatePass('');
           setPrefs((p) => ({ ...p, mode: 'coding' }));
+          setTab('chat');
           setNotice('اتفتح وضع البرمجة.', 'ok');
         } else {
-          setGateError(String(data?.message || 'كلمة السر مش صح. جرّب تاني.'));
+          setGateError(String(data?.message || 'الكود مش صح. جرّب تاني.'));
         }
       } catch {
         setGateError('مش عارف أوصل للسيرفر. جرّب تاني.');
@@ -859,8 +900,43 @@ export default function App() {
     await fetch('/api/unlock', { method: 'DELETE' }).catch(() => {});
     setUnlocked(false);
     setPrefs((p) => ({ ...p, mode: 'study' }));
-    setNotice('اتقفل وضع البرمجة. هتحتاج كلمة السر تاني.', 'ok');
+    setNotice('اتقفل وضع البرمجة. هتحتاج كود التفعيل تاني.', 'ok');
   }, []);
+
+  const openConvo = useCallback((id: string) => {
+    setActiveId(id);
+    setDrawer(false);
+    setTab('chat');
+  }, []);
+
+  /** Home's premium banner and the settings card both land here. */
+  const openPremium = useCallback(() => {
+    if (unlocked) {
+      setPrefs((p) => ({ ...p, mode: 'coding' }));
+      setTab('chat');
+      return;
+    }
+    setGatePass('');
+    setGateError('');
+    setGateOpen(true);
+  }, [unlocked]);
+
+  /** Every document uploaded on this device, newest first, for the library. */
+  const docs = useMemo(() => {
+    const map = new Map<string, { name: string; chars: number; convId: string; title: string; at: number }>();
+    for (const conv of [...convos].sort((a, b) => b.updatedAt - a.updatedAt)) {
+      const doc = conv.doc;
+      if (!doc || map.has(doc.name)) continue;
+      map.set(doc.name, {
+        name: doc.name,
+        chars: doc.chars,
+        convId: conv.id,
+        title: conv.title,
+        at: conv.updatedAt,
+      });
+    }
+    return Array.from(map.values());
+  }, [convos]);
 
   const messages = active?.messages ?? [];
   const coding = prefs.mode === 'coding';
@@ -883,6 +959,84 @@ export default function App() {
     if (name === 'spark') return <SparkIcon width={18} height={18} />;
     return <ChevronIcon width={18} height={18} />;
   };
+
+  /** Saves name, age and school year from the settings card. */
+  const saveProfile = useCallback(() => {
+    const name = edit.name.trim().replace(/\s+/g, ' ');
+    const age = Number(edit.age);
+    const lvl = getLevel(edit.levelId || prefs.levelId);
+    if (name.length < 2) {
+      setProfMsg('اكتب اسمك الأول.');
+      return;
+    }
+    if (!Number.isFinite(age) || Math.round(age) !== age || age < 10 || age > 45) {
+      setProfMsg('اكتب سنك بالأرقام، بين ١٠ و٤٥.');
+      return;
+    }
+    if (lvl.needsTrack && !edit.trackId) {
+      setProfMsg('اختار المسار بتاعك.');
+      return;
+    }
+    const trackId = lvl.needsTrack ? edit.trackId : null;
+    setProfile(writeProfile({ name, age, levelId: lvl.id, trackId }));
+    setPrefs((p) => ({ ...p, levelId: lvl.id, trackId }));
+    if (active) patchConv(active.id, { levelId: lvl.id, trackId });
+    setProfMsg('اتحفظت بياناتك.');
+  }, [active, edit, patchConv, prefs.levelId]);
+
+  /** One conversation row: the drawer and the المحادثات screen share it. */
+  const convoRow = (conv: Conversation) => (
+    <div
+      key={conv.id}
+      className={`side-item ${conv.id === activeId ? 'active' : ''}`}
+      onClick={() => {
+        if (renaming === conv.id) return;
+        openConvo(conv.id);
+      }}
+    >
+      {renaming === conv.id ? (
+        <input
+          className="rename-input"
+          autoFocus
+          value={renameValue}
+          onChange={(e) => setRenameValue(e.target.value)}
+          onClick={(e) => e.stopPropagation()}
+          onBlur={() => saveRename(conv.id)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') saveRename(conv.id);
+            if (e.key === 'Escape') setRenaming(null);
+          }}
+        />
+      ) : (
+        <span className="side-title">{conv.title}</span>
+      )}
+      {renaming === conv.id ? null : (
+        <span className="side-actions">
+          <button
+            className="mini-btn"
+            aria-label="إعادة تسمية"
+            onClick={(e) => {
+              e.stopPropagation();
+              setRenaming(conv.id);
+              setRenameValue(conv.title);
+            }}
+          >
+            <PencilIcon width={15} height={15} />
+          </button>
+          <button
+            className="mini-btn"
+            aria-label="حذف"
+            onClick={(e) => {
+              e.stopPropagation();
+              deleteChat(conv.id);
+            }}
+          >
+            <TrashIcon width={15} height={15} />
+          </button>
+        </span>
+      )}
+    </div>
+  );
 
   return (
     <div className={`shell ${drawer ? 'drawer-open' : ''}`}>
@@ -908,59 +1062,7 @@ export default function App() {
           {grouped.map(([label, items]) => (
             <div key={label} className="side-group">
               <span className="side-label">{label}</span>
-              {items.map((conv) => (
-                <div
-                  key={conv.id}
-                  className={`side-item ${conv.id === activeId ? 'active' : ''}`}
-                  onClick={() => {
-                    if (renaming === conv.id) return;
-                    setActiveId(conv.id);
-                    setDrawer(false);
-                  }}
-                >
-                  {renaming === conv.id ? (
-                    <input
-                      className="rename-input"
-                      autoFocus
-                      value={renameValue}
-                      onChange={(e) => setRenameValue(e.target.value)}
-                      onClick={(e) => e.stopPropagation()}
-                      onBlur={() => saveRename(conv.id)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') saveRename(conv.id);
-                        if (e.key === 'Escape') setRenaming(null);
-                      }}
-                    />
-                  ) : (
-                    <span className="side-title">{conv.title}</span>
-                  )}
-                  {renaming === conv.id ? null : (
-                    <span className="side-actions">
-                      <button
-                        className="mini-btn"
-                        aria-label="إعادة تسمية"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setRenaming(conv.id);
-                          setRenameValue(conv.title);
-                        }}
-                      >
-                        <PencilIcon width={15} height={15} />
-                      </button>
-                      <button
-                        className="mini-btn"
-                        aria-label="حذف"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          deleteChat(conv.id);
-                        }}
-                      >
-                        <TrashIcon width={15} height={15} />
-                      </button>
-                    </span>
-                  )}
-                </div>
-              ))}
+              {items.map(convoRow)}
             </div>
           ))}
         </div>
@@ -980,7 +1082,7 @@ export default function App() {
           ) : null}
           <SupportCard compact />
           <p className="app-version" title="لو الأرقام دي مختلفة عن اللي في التقرير، الصفحة عندك نسخة قديمة">
-            {VERSION_TEXT}
+            الإصدار <span className="ver-num">{APP_VERSION} · {BUILD_DATE}</span>
           </p>
           <button className="logout" onClick={logout}>
             خروج
@@ -991,6 +1093,7 @@ export default function App() {
       {drawer ? <button className="scrim" aria-label="إغلاق" onClick={() => setDrawer(false)} /> : null}
 
       <main className="main">
+        <div className={`chat-view ${tab === 'chat' ? '' : 'is-hidden'}`}>
         <header className="topbar">
           <button className="icon-btn only-mobile" onClick={() => setDrawer(true)} aria-label="القائمة">
             <MenuIcon />
@@ -1015,7 +1118,8 @@ export default function App() {
                 <Logo size={64} />
               </div>
               <h2>
-                أهلاً بيك في <span className="grad-text">RekoAi</span>
+                {profile?.name ? `أهلاً يا ${profile.name} في ` : 'أهلاً بيك في '}
+                <span className="grad-text">RekoAi</span>
               </h2>
               <p className="empty-sub">
                 {coding
@@ -1167,19 +1271,12 @@ export default function App() {
             </button>
             <button
               type="button"
-              className={coding ? 'on' : ''}
-              onClick={() => {
-                if (coding) return;
-                if (unlocked) {
-                  setPrefs((p) => ({ ...p, mode: 'coding' }));
-                } else {
-                  setGatePass('');
-                  setGateError('');
-                  setGateOpen(true);
-                }
-              }}
+              className={`premium-tab ${coding ? 'on' : ''} ${unlocked ? 'is-unlocked' : ''}`}
+              onClick={openPremium}
             >
+              <CrownIcon width={13} height={13} />
               برمجة
+              <span className="premium-badge">{unlocked ? 'مفتوح' : 'بريميوم'}</span>
             </button>
             {coding && unlocked ? (
               <button type="button" className="lock-pill" onClick={lockCoding}>
@@ -1279,12 +1376,259 @@ export default function App() {
                 disabled={!draft.trim() && !pending.length}
                 aria-label="إرسال"
               >
-                <SendIcon />
+                <PlaneIcon />
               </button>
             )}
           </form>
           <p className="hint">RekoAi ممكن يغلط. راجع الإجابة المهمة مع كتابك.</p>
         </div>
+        </div>
+
+        {tab === 'home' ? (
+          <Home
+            name={profile?.name || ''}
+            levelName={level.name}
+            trackName={track?.name ?? null}
+            convos={convos}
+            unlocked={unlocked}
+            codingActive={coding}
+            onAsk={(text) => send(text, 'chat')}
+            onCard={(mode, text) => send(text, mode as Mode)}
+            onUpload={() => fileRef.current?.click()}
+            onOpenConvo={openConvo}
+            onSeeAll={() => setTab('chats')}
+            onSettings={() => setTab('settings')}
+            onPremium={openPremium}
+            onLock={lockCoding}
+          />
+        ) : null}
+
+        {tab === 'chats' ? (
+          <section className="view">
+            <header className="view-head">
+              <h1>المحادثات</h1>
+              <button className="view-btn" onClick={newChat}>
+                <PlusIcon width={16} height={16} />
+                جديدة
+              </button>
+            </header>
+            <div className="view-body">
+              {grouped.map(([label, items]) => (
+                <div key={label} className="side-group">
+                  <span className="side-label">{label}</span>
+                  {items.map(convoRow)}
+                </div>
+              ))}
+              {!convos.length ? <p className="view-note">لسه مفيش محادثات.</p> : null}
+            </div>
+          </section>
+        ) : null}
+
+        {tab === 'library' ? (
+          <section className="view">
+            <header className="view-head">
+              <h1>المكتبة</h1>
+              <button className="view-btn" onClick={() => fileRef.current?.click()} disabled={uploading}>
+                <UploadIcon width={16} height={16} />
+                ارفع ملف
+              </button>
+            </header>
+            <div className="view-body">
+              {docs.length ? (
+                <>
+                  <p className="view-note">المذكرات اللي رفعتها. اضغط على أي واحدة تكمّل عليها.</p>
+                  {docs.map((doc) => (
+                    <button key={doc.name} className="lib-item" onClick={() => openConvo(doc.convId)}>
+                      <span className="lib-icon" aria-hidden="true">
+                        <DocIcon width={18} height={18} />
+                      </span>
+                      <span className="lib-text">
+                        <span className="lib-name">{doc.name}</span>
+                        <span className="lib-sub">
+                          {Number(doc.chars).toLocaleString('ar-EG')} حرف · {doc.title}
+                        </span>
+                      </span>
+                      <ArrowIcon width={15} height={15} />
+                    </button>
+                  ))}
+                </>
+              ) : (
+                <div className="view-empty">
+                  <span className="view-empty-icon" aria-hidden="true">
+                    <OpenBookIcon width={26} height={26} />
+                  </span>
+                  <p className="view-empty-title">المكتبة فاضية</p>
+                  <p className="view-empty-sub">
+                    ارفع مذكرة PDF أو صورة أو ملف Word، وأنا ألخصها وأمتحنك فيها.
+                  </p>
+                  <button className="btn-primary" onClick={() => fileRef.current?.click()} disabled={uploading}>
+                    {uploading ? 'بيقرأ الملف…' : 'ارفع مذكرة'}
+                  </button>
+                </div>
+              )}
+            </div>
+          </section>
+        ) : null}
+
+        {tab === 'settings' ? (
+          <section className="view">
+            <header className="view-head">
+              <h1>الإعدادات</h1>
+            </header>
+            <div className="view-body">
+              <div className="set-card plain">
+                <div className="set-card-head">بياناتك</div>
+                <p className="set-card-sub">الاسم والسن والسنة الدراسية اللي كتبتهم في التسجيل. السنة الدراسية هي اللي بتظبط المنهج.</p>
+                <div className="data-grid">
+                  <label className="data-field">
+                    <span>الاسم</span>
+                    <input
+                      className="data-input"
+                      value={edit.name}
+                      onChange={(e) => {
+                        setEdit((v) => ({ ...v, name: e.target.value }));
+                        if (profMsg) setProfMsg('');
+                      }}
+                      autoCapitalize="words"
+                      autoCorrect="off"
+                      spellCheck={false}
+                    />
+                  </label>
+                  <label className="data-field age">
+                    <span>السن</span>
+                    <input
+                      className="data-input"
+                      value={edit.age}
+                      inputMode="numeric"
+                      dir="ltr"
+                      onChange={(e) => {
+                        setEdit((v) => ({ ...v, age: e.target.value.replace(/[^\d]/g, '').slice(0, 2) }));
+                        if (profMsg) setProfMsg('');
+                      }}
+                    />
+                  </label>
+                </div>
+                <label className="data-field">
+                  <span>السنة الدراسية</span>
+                  <select
+                    className="data-input"
+                    value={edit.levelId}
+                    onChange={(e) => {
+                      setEdit((v) => ({ ...v, levelId: e.target.value, trackId: '' }));
+                      if (profMsg) setProfMsg('');
+                    }}
+                  >
+                    {LEVELS.map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {item.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                {getLevel(edit.levelId || prefs.levelId).needsTrack ? (
+                  <label className="data-field">
+                    <span>المسار</span>
+                    <select
+                      className="data-input"
+                      value={edit.trackId}
+                      onChange={(e) => {
+                        setEdit((v) => ({ ...v, trackId: e.target.value }));
+                        if (profMsg) setProfMsg('');
+                      }}
+                    >
+                      <option value="">اختار مسارك</option>
+                      {TRACKS.map((item) => (
+                        <option key={item.id} value={item.id}>
+                          {item.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ) : null}
+                {profMsg ? <p className="data-msg">{profMsg}</p> : null}
+                <div className="set-card-actions">
+                  <button className="set-btn" onClick={saveProfile}>
+                    حفظ بياناتي
+                  </button>
+                </div>
+              </div>
+
+              <button className="set-row" onClick={() => setSheet(true)}>
+                <span className="set-icon" aria-hidden="true">
+                  <BookIcon width={18} height={18} />
+                </span>
+                <span className="set-text">
+                  <span className="set-title">المرحلة والمسار</span>
+                  <span className="set-sub">
+                    {level.name}
+                    {track ? ` · ${track.name}` : ''}
+                  </span>
+                </span>
+                <ChevronIcon width={16} height={16} />
+              </button>
+
+              <div className={`set-card ${unlocked ? 'is-open' : ''}`}>
+                <div className="set-card-head">
+                  <CrownIcon width={17} height={17} />
+                  <span>وضع البرمجة</span>
+                  <span className="set-badge">{unlocked ? 'مفتوح' : 'بريميوم'}</span>
+                </div>
+                <p className="set-card-sub">
+                  {unlocked
+                    ? 'مفتوح على الجهاز ده بكود التفعيل. القفل بيقفل لوحده بعد ١٢ ساعة.'
+                    : 'مساعد برمجي كامل: يشرح كودك ويصلّحه ويكتب ملفات جاهزة للتنزيل والمعاينة. بيتفتح بكود التفعيل.'}
+                </p>
+                <div className="set-card-actions">
+                  {unlocked ? (
+                    <>
+                      <button className="set-btn ghost" onClick={lockCoding}>
+                        اقفل الوضع
+                      </button>
+                      <button className="set-btn" onClick={openPremium}>
+                        ادخل وضع البرمجة
+                      </button>
+                    </>
+                  ) : (
+                    <button className="set-btn" onClick={openPremium}>
+                      افتح بالكود
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <SupportCard />
+
+              <p className="set-version">
+                الإصدار <span className="ver-num">{APP_VERSION} · {BUILD_DATE}</span>
+              </p>
+              <p className="set-note">
+                الدخول برمز دعوة بس، والمحادثات بتتحفظ على الجهاز ده. لو الرمز ضاع اطلبه من صاحب الدعوة.
+              </p>
+              <button className="logout" onClick={logout}>
+                خروج
+              </button>
+            </div>
+          </section>
+        ) : null}
+
+        <nav className="tabbar" aria-label="التنقل">
+          <button className={`tab ${tab === 'home' ? 'on' : ''}`} onClick={() => setTab('home')}>
+            <HomeIcon width={20} height={20} />
+            <span>الرئيسية</span>
+          </button>
+          <button className={`tab ${tab === 'library' ? 'on' : ''}`} onClick={() => setTab('library')}>
+            <OpenBookIcon width={20} height={20} />
+            <span>المكتبة</span>
+          </button>
+          <button className={`tab ${tab === 'chats' ? 'on' : ''}`} onClick={() => setTab('chats')}>
+            <ChatIcon width={20} height={20} />
+            <span>المحادثات</span>
+          </button>
+          <button className={`tab ${tab === 'settings' ? 'on' : ''}`} onClick={() => setTab('settings')}>
+            <GearIcon width={20} height={20} />
+            <span>الإعدادات</span>
+          </button>
+        </nav>
       </main>
 
       <LevelSheet
@@ -1309,15 +1653,19 @@ export default function App() {
       {gateOpen ? (
         <div className="gate" role="dialog" aria-modal="true" aria-label="فتح وضع البرمجة">
           <form className="gate-card" onSubmit={unlockCoding}>
-            <div className="gate-head">
-              <span className="gate-lock" aria-hidden="true">
-                <LockIcon width={16} height={16} />
-              </span>
-              <div>
-                <h3>وضع البرمجة</h3>
-                <p className="gate-sub">اكتب كلمة السر عشان تفتح وضع البرمجة.</p>
-              </div>
-            </div>
+            <span className="gate-crown" aria-hidden="true">
+              <CrownIcon width={26} height={26} />
+            </span>
+            <span className="gate-badge">بريميوم</span>
+            <h3 className="gate-title">وضع البرمجة</h3>
+            <p className="gate-sub">
+              مساعد برمجي كامل: يشرح كودك سطر سطر، يصلّح الأخطاء، ويكتب ملفات جاهزة للتنزيل والمعاينة.
+            </p>
+            <ul className="gate-list">
+              <li>اكتب كود التفعيل عشان تفتح الوضع على الجهاز ده.</li>
+              <li>الفتح بيفضل ١٢ ساعة، وبعدها هيتقفل لوحده.</li>
+              <li>مش معاك كود؟ اطلبه من صاحب الدعوة.</li>
+            </ul>
             <input
               className="gate-input"
               type="password"
@@ -1326,7 +1674,7 @@ export default function App() {
                 setGatePass(e.target.value);
                 if (gateError) setGateError('');
               }}
-              placeholder="كلمة السر"
+              placeholder="كود التفعيل"
               dir="ltr"
               autoCapitalize="none"
               autoCorrect="off"
@@ -1340,7 +1688,7 @@ export default function App() {
                 إلغاء
               </button>
               <button type="submit" className="gate-btn" disabled={gateBusy}>
-                {gateBusy ? 'بيتحقق…' : 'فتح'}
+                {gateBusy ? 'بيتحقق…' : 'افتح الوضع'}
               </button>
             </div>
           </form>

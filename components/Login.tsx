@@ -1,24 +1,68 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { Logo, SparkIcon } from './icons';
 import SupportCard from './SupportCard';
+import { applyLevel, readProfile, writeProfile } from '@/lib/profile';
+import { LEVELS, TRACKS, getLevel } from '@/lib/curriculum';
+
+const AGE_MIN = 10;
+const AGE_MAX = 45;
 
 export default function Login() {
   const router = useRouter();
   const [code, setCode] = useState('');
+  const [name, setName] = useState('');
+  const [age, setAge] = useState('');
+  const [levelId, setLevelId] = useState('');
+  const [trackId, setTrackId] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+
+  // A phone that signed up before remembers what it was told: show it again
+  // instead of asking a returning student to retype everything.
+  useEffect(() => {
+    const saved = readProfile();
+    if (!saved) return;
+    if (saved.name) setName(saved.name);
+    if (saved.age) setAge(String(saved.age));
+    if (saved.levelId) setLevelId(saved.levelId);
+    if (saved.trackId) setTrackId(saved.trackId);
+  }, []);
+
+  const level = levelId ? getLevel(levelId) : null;
+  const needsTrack = !!level?.needsTrack;
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     if (busy) return;
-    const value = code.trim();
-    if (!value) {
-      setError('اكتب رمز الدعوة الأول.');
+
+    const cleanName = name.trim().replace(/\s+/g, ' ');
+    if (cleanName.length < 2) {
+      setError('اكتب اسمك الأول.');
       return;
     }
+    const ageNumber = Number(age.trim());
+    if (!Number.isFinite(ageNumber) || Math.round(ageNumber) !== ageNumber || ageNumber < AGE_MIN || ageNumber > AGE_MAX) {
+      setError(`اكتب سنك بالأرقام، بين ${AGE_MIN} و${AGE_MAX}.`);
+      return;
+    }
+    if (!levelId) {
+      setError('اختار سنتك الدراسية.');
+      return;
+    }
+    if (needsTrack && !trackId) {
+      setError('اختار المسار بتاعك.');
+      return;
+    }
+
+    const value = code.trim();
+    if (!value) {
+      setError('اكتب رمز الدعوة.');
+      return;
+    }
+
     setBusy(true);
     setError('');
     try {
@@ -29,6 +73,11 @@ export default function Login() {
       });
       const data: any = await res.json().catch(() => ({}));
       if (res.ok && data?.ok) {
+        // Kept on this device only, after the server accepted the invite. The
+        // school year goes where the app keeps the level, so the curriculum
+        // follows it.
+        writeProfile({ name: cleanName, age: ageNumber, levelId, trackId: needsTrack ? trackId : null });
+        applyLevel(levelId, needsTrack ? trackId : null);
         router.refresh();
         return;
       }
@@ -54,6 +103,88 @@ export default function Login() {
         </div>
 
         <form onSubmit={submit} className="login-form">
+          <div className="login-row">
+            <div className="login-field">
+              <label htmlFor="name">الاسم</label>
+              <input
+                id="name"
+                className="login-input"
+                value={name}
+                onChange={(e) => {
+                  setName(e.target.value);
+                  if (error) setError('');
+                }}
+                placeholder="اسمك"
+                autoCapitalize="words"
+                autoCorrect="off"
+                spellCheck={false}
+                disabled={busy}
+              />
+            </div>
+            <div className="login-field age">
+              <label htmlFor="age">السن</label>
+              <input
+                id="age"
+                className="login-input"
+                value={age}
+                onChange={(e) => {
+                  setAge(e.target.value.replace(/[^\d]/g, '').slice(0, 2));
+                  if (error) setError('');
+                }}
+                placeholder="17"
+                dir="ltr"
+                inputMode="numeric"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                disabled={busy}
+              />
+            </div>
+          </div>
+
+          <label htmlFor="year">السنة الدراسية</label>
+          <select
+            id="year"
+            className="login-input login-select"
+            value={levelId}
+            onChange={(e) => {
+              setLevelId(e.target.value);
+              setTrackId('');
+              if (error) setError('');
+            }}
+            disabled={busy}
+          >
+            <option value="">اختار سنتك الدراسية</option>
+            {LEVELS.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.name}
+              </option>
+            ))}
+          </select>
+
+          {needsTrack ? (
+            <>
+              <label htmlFor="track">المسار</label>
+              <select
+                id="track"
+                className="login-input login-select"
+                value={trackId}
+                onChange={(e) => {
+                  setTrackId(e.target.value);
+                  if (error) setError('');
+                }}
+                disabled={busy}
+              >
+                <option value="">اختار مسارك</option>
+                {TRACKS.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.name}
+                  </option>
+                ))}
+              </select>
+            </>
+          ) : null}
+
           <label htmlFor="invite">رمز الدعوة</label>
           <input
             id="invite"
@@ -79,13 +210,13 @@ export default function Login() {
 
         <ul className="login-points">
           <li>
-            <SparkIcon width={15} height={15} /> ردود على منهج مرحلتك
+            <SparkIcon width={15} height={15} /> ردود على منهج سنتك الدراسية
           </li>
           <li>
             <SparkIcon width={15} height={15} /> ارفع مذكرتك واسأل عليها
           </li>
           <li>
-            <SparkIcon width={15} height={15} /> محادثاتك محفوظة على جهازك
+            <SparkIcon width={15} height={15} /> بياناتك ومحادثاتك على الجهاز ده بس
           </li>
         </ul>
       </section>
