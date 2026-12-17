@@ -681,6 +681,14 @@ export default function App() {
       entry.queue += text;
       revealRef.current.set(msgId, entry);
       if (entry.timer) return;
+      // The first few characters go out at once: waiting for the typing tick
+      // is what made the start of an answer feel late.
+      const head = Math.min(entry.queue.length, 14);
+      if (head > 0) {
+        const first = entry.queue.slice(0, head);
+        entry.queue = entry.queue.slice(head);
+        appendToMessage(convId, msgId, first);
+      }
       entry.timer = setInterval(() => {
         const current = revealRef.current.get(msgId);
         if (!current) return;
@@ -786,6 +794,7 @@ export default function App() {
       pollsRef.current.add(jobId);
       let cursor = cursorsRef.current.get(jobId) ?? 0;
       let polls = 0;
+      const pollStarted = Date.now();
       /** Ends the answer only after the text already received is on screen. */
       const settle = (opts: { error?: string | null; partial?: boolean; empty?: string; fallback?: boolean } = {}) => {
         flushReveal(convId, msgId);
@@ -887,7 +896,11 @@ export default function App() {
           // Two quick reads so the first words land fast, then a calm cadence:
           // a quarter of the requests, and the typing effect keeps it live.
           polls += 1;
-          await sleep(polls <= 2 ? 900 : 2500);
+          // Front-loaded: watch closely for the first four seconds, which is
+          // when the student is waiting for the first word, then settle back to
+          // the calm cadence that keeps the Redis and invocation count low.
+          const elapsed = Date.now() - pollStarted;
+          await sleep(elapsed < 4_000 ? 700 : 2_500);
         }
       } finally {
         pollsRef.current.delete(jobId);

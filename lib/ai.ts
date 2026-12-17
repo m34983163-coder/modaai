@@ -430,82 +430,79 @@ async function* geminiDeltas(opts: {
   let usageTotal = 0;
 
   for (const model of opts.models) {
-    for (let attempt = 0; attempt < 3; attempt++) {
-      if (Date.now() > deadline) break;
-      let res: Response;
-      try {
-        res = await geminiCall({ ...opts, model, stream: true });
-      } catch (err: any) {
-        if (String(err?.name) === 'AbortError' || String(err?.name) === 'TimeoutError') throw err;
-        lastStatus = 0;
-        lastError = String(err?.message || err);
-        await sleep(400);
-        continue;
-      }
+    if (Date.now() > deadline) break;
 
-      if (res.ok && res.body) {
-        let produced = false;
-        let finishReason = '';
-        let streamError: any = null;
-        try {
-          for await (const payload of sseLines(res.body)) {
-            let data: any;
-            try {
-              data = JSON.parse(payload);
-            } catch {
-              continue;
-            }
-            if (data?.promptFeedback?.blockReason) {
-              const refusal: any = new Error('الموديل رفض السؤال ده. جرّب تعيد صياغته.');
-              refusal.refusal = true;
-              throw refusal;
-            }
-            const parts = data?.candidates?.[0]?.content?.parts;
-            if (Array.isArray(parts)) {
-              for (const p of parts) {
-                if (typeof p?.text === 'string' && p.text) {
-                  produced = true;
-                  yield { text: p.text };
-                }
+    let res: Response;
+    try {
+      res = await geminiCall({ ...opts, model, stream: true });
+    } catch (err: any) {
+      if (String(err?.name) === 'AbortError' || String(err?.name) === 'TimeoutError') throw err;
+      lastStatus = 0;
+      lastError = String(err?.message || err);
+      // A connection that failed this model may well fail the next one too,
+      // but walking on costs nothing and keeps the wait short.
+      continue;
+    }
+
+    if (res.ok && res.body) {
+      let produced = false;
+      let finishReason = '';
+      let streamError: any = null;
+      try {
+        for await (const payload of sseLines(res.body)) {
+          let data: any;
+          try {
+            data = JSON.parse(payload);
+          } catch {
+            continue;
+          }
+          if (data?.promptFeedback?.blockReason) {
+            const refusal: any = new Error('الموديل رفض السؤال ده. جرّب تعيد صياغته.');
+            refusal.refusal = true;
+            throw refusal;
+          }
+          const parts = data?.candidates?.[0]?.content?.parts;
+          if (Array.isArray(parts)) {
+            for (const p of parts) {
+              if (typeof p?.text === 'string' && p.text) {
+                produced = true;
+                yield { text: p.text };
               }
             }
-            const meta = data?.usageMetadata;
-            if (meta && typeof meta.totalTokenCount === 'number' && meta.totalTokenCount > 0) {
-              usageTotal = meta.totalTokenCount;
-            }
-            const reason = data?.candidates?.[0]?.finishReason;
-            if (typeof reason === 'string' && reason) finishReason = reason;
           }
-        } catch (err: any) {
-          streamError = err;
+          const meta = data?.usageMetadata;
+          if (meta && typeof meta.totalTokenCount === 'number' && meta.totalTokenCount > 0) {
+            usageTotal = meta.totalTokenCount;
+          }
+          const reason = data?.candidates?.[0]?.finishReason;
+          if (typeof reason === 'string' && reason) finishReason = reason;
         }
-        if (!streamError) {
-          if (usageTotal) yield { usage: { total: usageTotal } };
-          if (finishReason) yield { finishReason };
-          return;
-        }
-        if (produced) throw streamError;
-        lastError = String(streamError?.message || streamError);
-        lastStatus = 0;
-        break; // nothing came out, try the next model
+      } catch (err: any) {
+        streamError = err;
       }
-
-      lastStatus = res.status;
-      lastError = await res.text().catch(() => '');
-      const busy = res.status === 503 || res.status === 429;
-      if (busy) {
-        sawBusy = true;
-        coolDown.set(model, Date.now() + COOLDOWN_MS);
-        if (attempt < 2) {
-          await sleep(attempt === 0 ? 600 : 1500);
-          continue;
-        }
-        coolDown.set(model, Date.now() + COOLDOWN_MS);
-        break;
+      if (!streamError) {
+        if (usageTotal) yield { usage: { total: usageTotal } };
+        if (finishReason) yield { finishReason };
+        return;
       }
-      if (res.status === 404 || (res.status === 400 && /model/i.test(lastError))) break;
-      throw new Error(describeError(res.status, lastError));
+      if (produced) throw streamError;
+      lastError = String(streamError?.message || streamError);
+      lastStatus = 0;
+      continue; // nothing came out of this model, try the next one
     }
+
+    lastStatus = res.status;
+    lastError = await res.text().catch(() => '');
+    const busy = res.status === 503 || res.status === 429;
+    if (busy) {
+      // Busy or out of quota: put the model aside and try the next one at
+      // once. Waiting on the same model was the slow part.
+      sawBusy = true;
+      coolDown.set(model, Date.now() + COOLDOWN_MS);
+      continue;
+    }
+    if (res.status === 404 || (res.status === 400 && /model/i.test(lastError))) continue;
+    throw taggedError(res.status, lastError);
   }
 
   if (sawBusy && !lastStatus) lastStatus = 503;
