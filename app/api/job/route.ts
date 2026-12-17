@@ -6,7 +6,7 @@ import { jobStore } from '@/lib/store';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
-export const maxDuration = 60;
+export const maxDuration = 300;
 
 /** A job whose runner stopped writing this long ago is taken over on the next poll. */
 const STALE_MS = 9_000;

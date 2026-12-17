@@ -11,7 +11,7 @@ import { jobsArePersistent, jobStore } from '@/lib/store';
 
 export const runtime = 'nodejs';
 /** The answer keeps running after this response is sent, up to this ceiling. */
-export const maxDuration = 60;
+export const maxDuration = 300;
 
 const MODES: Mode[] = ['chat', 'summary', 'quiz', 'plan', 'code'];
 
@@ -81,18 +81,32 @@ async function handle(req: Request) {
   const chosen = coding ? studyModel('vip') : studyModel(payload?.model);
   let account: { userId: string; model: typeof chosen.id; via: 'primary' | 'fallback' } | undefined;
 
+  // Carrying a long answer on is part of the same answer, so it is not charged
+  // a second time. It only counts as a continuation when the request really
+  // carries a partial answer to continue from.
+  const msgs: any[] = Array.isArray(payload?.messages) ? payload.messages : [];
+  const lastAssistant = [...msgs].reverse().find((m) => m?.role === 'assistant');
+  const continuation =
+    payload?.continuation === true &&
+    typeof lastAssistant?.content === 'string' &&
+    lastAssistant.content.length > 200;
+
   if (userId) {
     await registerUser(userId);
-    const reserve = await reserveAnswer(userId, chosen.id, { skipPersonal: coding });
-    if (!reserve.ok) {
-      const other = chosen.id === 'rekoen' ? 'Reko.vip' : 'Rekoen';
-      const message =
-        reserve.reason === 'project'
-          ? `خلصت حصة ${chosen.label} النهاردة لكل الناس. كمّل بكرة، أو جرّب ${other} لو لسه فيه حصة.`
-          : `خلصت حصتك النهاردة من ${chosen.label}. جرّب ${other}، أو كمّل بكرة.`;
-      return json({ error: 'quota', model: chosen.id, reason: reserve.reason, message }, 403);
+    if (continuation) {
+      account = undefined;
+    } else {
+      const reserve = await reserveAnswer(userId, chosen.id, { skipPersonal: coding });
+      if (!reserve.ok) {
+        const other = chosen.id === 'rekoen' ? 'Reko.vip' : 'Rekoen';
+        const message =
+          reserve.reason === 'project'
+            ? `خلصت حصة ${chosen.label} النهاردة لكل الناس. كمّل بكرة، أو جرّب ${other} لو لسه فيه حصة.`
+            : `خلصت حصتك النهاردة من ${chosen.label}. جرّب ${other}، أو كمّل بكرة.`;
+        return json({ error: 'quota', model: chosen.id, reason: reserve.reason, message }, 403);
+      }
+      account = { userId, model: chosen.id, via: reserve.via };
     }
-    account = { userId, model: chosen.id, via: reserve.via };
   }
 
   const docName = typeof payload?.docName === 'string' && payload.docName ? payload.docName.slice(0, 120) : null;

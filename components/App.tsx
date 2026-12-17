@@ -50,6 +50,8 @@ import {
 } from './icons';
 
 const JOBS_KEY = 'rekoai.jobs.v1';
+/** Automatic continuations of one long answer before the button takes over. */
+const MAX_AUTO_CONTINUE = 3;
 const MAX_IMAGES = 4;
 const MAX_EDGE = 1600;
 const TARGET_CHARS = 420_000;
@@ -261,6 +263,8 @@ export default function App() {
   /** Text received but not shown yet, so an answer types out smoothly. */
   const revealRef = useRef<Map<string, { queue: string; timer: ReturnType<typeof setInterval> | null }>>(new Map());
   const convosRef = useRef<Conversation[]>([]);
+  /** How many times each answer has been continued automatically. */
+  const autoContRef = useRef(new Map<string, number>());
   /** The exact objects already written, so only changed chats are re-saved. */
   const savedRef = useRef<Map<string, Conversation>>(new Map());
   const lastFailRef = useRef(0);
@@ -811,7 +815,14 @@ export default function App() {
           if (!res) {
             failures += 1;
             if (failures > 40) {
-              settle({ error: 'النت قطع والرد مش راجع. جرّب تسأل تاني.' });
+              const conv = convosRef.current.find((c) => c.id === convId);
+              const msg = conv?.messages.find((m) => m.id === msgId);
+              // Whatever arrived is kept: it can be continued, not thrown away.
+              settle(
+                msg?.content
+                  ? { partial: true }
+                  : { error: 'النت قطع والرد مش راجع. جرّب تسأل تاني.' },
+              );
               forgetJob(jobId);
               return;
             }
@@ -888,18 +899,30 @@ export default function App() {
 
   const startJob = useCallback(
     async (convId: string, botId: string, body: Record<string, unknown>) => {
-      let res: Response;
-      try {
-        res = await fetch('/api/chat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            ...body,
-            model: prefs.mode === 'coding' ? undefined : prefs.model || 'rekoen',
-          }),
+      const payload = JSON.stringify({
+        ...body,
+        model: prefs.mode === 'coding' ? undefined : prefs.model || 'rekoen',
+      });
+      // One dropped request is a network hiccup, not a lost question: try twice
+      // before saying anything to the student.
+      let res: Response | null = null;
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        try {
+          res = await fetch('/api/chat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: payload,
+          });
+          break;
+        } catch {
+          res = null;
+          if (attempt === 1) await new Promise((r) => setTimeout(r, 1200));
+        }
+      }
+      if (!res) {
+        settleJob(convId, botId, {
+          error: 'النت قطع والسؤال محفوظ عندك. اضغط «إعادة التوليد» أو ابعت السؤال تاني لما النت يرجع.',
         });
-      } catch {
-        settleJob(convId, botId, { error: 'الطلب مش وصل للسيرفر (شبكة أو حجب). اتأكد من النت وجرّب تاني.' });
         return;
       }
 
@@ -1037,44 +1060,74 @@ export default function App() {
    * back to the model as the turn it should carry on from, and the stream is
    * appended where it stopped. If it caps again the button stays.
    */
+  const runContinuation = useCallback(
+    (convId: string, msgId: string, auto = false) => {
+      const conv = convosRef.current.find((c) => c.id === convId);
+      if (!conv || conv.pending) return false;
+      const idx = conv.messages.findIndex((m) => m.id === msgId);
+      if (idx < 0) return false;
+      const last = conv.messages[idx];
+      if (!last.content.trim()) return false;
+
+      // The server keeps 6000 characters of each turn, so send the end of the
+      // answer (where it stopped) rather than a cut-off beginning.
+      const tail = last.content.length > 5000 ? `…\n${last.content.slice(-5000)}` : last.content;
+      const instruction = 'كمّل الرد من حيث ما وقفت بالظبط، من غير ما تعيد أي حاجة اتقالت ومن غير مقدمة.';
+      const history = [
+        ...conv.messages.slice(0, idx).map((m) => ({ role: m.role, content: m.content, images: m.images })),
+        { role: 'assistant' as const, content: tail },
+        { role: 'user' as const, content: instruction },
+      ];
+
+      stickRef.current = true;
+      setConvos((prev) =>
+        prev.map((c) =>
+          c.id === convId
+            ? {
+                ...c,
+                messages: c.messages.map((m) => (m.id === msgId ? { ...m, partial: false } : m)),
+                updatedAt: Date.now(),
+              }
+            : c,
+        ),
+      );
+
+      void startJob(convId, msgId, {
+        mode: prefs.mode === 'coding' ? 'code' : 'chat',
+        continuation: true,
+        messages: history,
+        levelId: conv.levelId,
+        trackId: conv.trackId,
+        docName: conv.doc?.name ?? null,
+        docText: conv.doc?.text ?? null,
+      });
+      if (auto) autoContRef.current.set(msgId, (autoContRef.current.get(msgId) || 0) + 1);
+      return true;
+    },
+    [prefs.mode, startJob],
+  );
+
+  /** The «كمّل الرد» button: same continuation, on the student's word. */
   const continueAnswer = useCallback(() => {
     if (!active || active.pending) return;
-    const msgs = active.messages;
-    const last = msgs[msgs.length - 1];
+    const last = active.messages[active.messages.length - 1];
     if (!last || last.role !== 'assistant' || !last.content.trim()) return;
+    runContinuation(active.id, last.id);
+  }, [active, runContinuation]);
 
-    // The server keeps 6000 characters of each turn, so send the end of the
-    // answer (where it stopped) rather than a cut-off beginning.
-    const tail = last.content.length > 5000 ? `…\n${last.content.slice(-5000)}` : last.content;
-    const instruction = 'كمّل الرد من حيث ما وقفت بالظبط، من غير ما تعيد أي حاجة اتقالت ومن غير مقدمة.';
-    const history = [
-      ...msgs.slice(0, -1).map((m) => ({ role: m.role, content: m.content, images: m.images })),
-      { role: 'assistant' as const, content: tail },
-      { role: 'user' as const, content: instruction },
-    ];
-
-    stickRef.current = true;
-    setConvos((prev) =>
-      prev.map((c) =>
-        c.id === active.id
-          ? {
-              ...c,
-              messages: c.messages.map((m) => (m.id === last.id ? { ...m, partial: false } : m)),
-              updatedAt: Date.now(),
-            }
-          : c,
-      ),
-    );
-
-    void startJob(active.id, last.id, {
-      mode: prefs.mode === 'coding' ? 'code' : 'chat',
-      messages: history,
-      levelId: active.levelId,
-      trackId: active.trackId,
-      docName: active.doc?.name ?? null,
-      docText: active.doc?.text ?? null,
-    });
-  }, [active, prefs.mode, startJob]);
+  /**
+   * A long answer that ran into the server's time limit is carried on by
+   * itself, up to three times, so the student never sees a timeout message for
+   * a normal long answer. After that the «كمّل الرد» button stays available.
+   */
+  useEffect(() => {
+    if (!active || active.pending) return;
+    const last = active.messages[active.messages.length - 1];
+    if (!last || last.role !== 'assistant' || !last.partial || !last.content.trim()) return;
+    const used = autoContRef.current.get(last.id) || 0;
+    if (used >= MAX_AUTO_CONTINUE) return;
+    runContinuation(active.id, last.id, true);
+  }, [active, runContinuation]);
 
   const newChat = useCallback(() => {
     const doc = active?.doc ?? convos.find((c) => c.doc)?.doc ?? null;

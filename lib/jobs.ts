@@ -22,11 +22,18 @@ export type JobInput = {
   account?: { userId: string; model: StudyModelId; via?: 'primary' | 'fallback' };
 };
 
-/** How long one job may run. Kept under the route's maxDuration. */
+/**
+ * How long one job may run. Vercel's Fluid compute gives a Hobby function 300
+ * seconds (default and maximum), so the answer gets almost five minutes here
+ * instead of the old 52, which is what made long answers hit the wall.
+ */
 export const JOB_BUDGET_MS = Math.min(
-  280_000,
-  Math.max(20_000, Number(process.env.REKOAI_JOB_MS) || 52_000),
+  290_000,
+  Math.max(20_000, Number(process.env.REKOAI_JOB_MS) || 280_000),
 );
+
+/** One model call may stream for this long before the pass is cut and resumed. */
+const PASS_MAX_MS = 150_000;
 
 /** A pass that stopped at the token ceiling gets picked up again. */
 const MAX_PASSES = 3;
@@ -37,6 +44,13 @@ const CONTINUE_PROMPT =
 
 export function newJobId(): string {
   return crypto.randomUUID().replace(/-/g, '').slice(0, 24);
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** The end of the answer so far, which is what the model continues from. */
+function tailOf(text: string): string {
+  return text.length > 6000 ? `…\n${text.slice(-6000)}` : text;
 }
 
 function isTimeout(err: any): boolean {
@@ -86,21 +100,27 @@ export async function runJob(id: string, input: JobInput, opts?: { resume?: bool
     for (let pass = 0; pass < MAX_PASSES; pass += 1) {
       const remaining = deadline - Date.now();
       if (remaining < MIN_PASS_MS) {
+        // Out of time for another pass. Whatever was written stays, and the
+        // answer is marked as unfinished so the app can carry it on by itself.
         partial = full.length > 0;
         break;
       }
 
       const continuing = pass > 0 || resume;
       const messages: ChatMsg[] = continuing
-        ? [...input.messages, { role: 'assistant', content: full }, { role: 'user', content: CONTINUE_PROMPT }]
+        ? [
+            ...input.messages,
+            { role: 'assistant', content: tailOf(full) },
+            { role: 'user', content: CONTINUE_PROMPT },
+          ]
         : input.messages;
       resume = false;
 
-      const signal = AbortSignal.timeout(Math.min(remaining - 1_200, 46_000));
       let finish = '';
       let passText = '';
       let buffer = '';
       let lastFlush = Date.now();
+      let passError: any = null;
 
       const flush = async () => {
         if (!buffer) return;
@@ -110,54 +130,79 @@ export async function runJob(id: string, input: JobInput, opts?: { resume?: bool
         await store.append(id, chunk).catch(() => {});
       };
 
-      try {
-        for await (const ev of answerDeltas({
-          system: input.system,
-          messages,
-          maxTokens: input.maxTokens,
-          speedFirst: input.speedFirst,
-          prefer: input.prefer,
-          signal,
-          deadline,
-        })) {
-          if (ev.text) {
-            passText += ev.text;
-            full += ev.text;
-            buffer += ev.text;
-          }
-          if (ev.via === 'fallback') servedByFallback = true;
-          if (ev.usage?.total) tokens += ev.usage.total;
-          if (ev.finishReason) finish = ev.finishReason;
+      // A pass that dies without a single word gets one more try before the
+      // student hears about it: a busy model usually answers on the retry.
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        passError = null;
+        const left = deadline - Date.now();
+        const signal = AbortSignal.timeout(Math.max(2_000, Math.min(left - 1_200, PASS_MAX_MS)));
+        try {
+          for await (const ev of answerDeltas({
+            system: input.system,
+            messages,
+            maxTokens: input.maxTokens,
+            speedFirst: input.speedFirst,
+            prefer: input.prefer,
+            signal,
+            deadline,
+          })) {
+            if (ev.text) {
+              passText += ev.text;
+              full += ev.text;
+              buffer += ev.text;
+            }
+            if (ev.via === 'fallback') servedByFallback = true;
+            if (ev.usage?.total) tokens += ev.usage.total;
+            if (ev.finishReason) finish = ev.finishReason;
 
-          // The browser reads the answer every couple of seconds, so writing to
-          // the store every 48 characters was pure overhead: one write per ~2s
-          // (or per 400 characters) is just as live and costs far less quota.
-          if (buffer && (flushes === 0 || buffer.length >= 400 || Date.now() - lastFlush > 2000)) {
-            lastFlush = Date.now();
-            await flush();
-            if (await store.isCancelled(id).catch(() => false)) {
-              cancelled = true;
-              break;
+            // The browser reads the answer every couple of seconds, so writing to
+            // the store every 48 characters was pure overhead: one write per ~2s
+            // (or per 400 characters) is just as live and costs far less quota.
+            if (buffer && (flushes === 0 || buffer.length >= 400 || Date.now() - lastFlush > 2000)) {
+              lastFlush = Date.now();
+              await flush();
+              if (await store.isCancelled(id).catch(() => false)) {
+                cancelled = true;
+                break;
+              }
             }
           }
+        } catch (err) {
+          passError = err;
         }
-      } catch (err) {
+
         await flush();
+        if (cancelled) break;
+        if (!passError) break;
+
         if (await store.isCancelled(id).catch(() => false)) {
           cancelled = true;
           break;
         }
-        if (isTimeout(err) && passText) {
-          // Ran out of time mid-answer: keep the text and continue if we can.
-          partial = true;
-          if (Date.now() < deadline - MIN_PASS_MS - 1_000) continue;
-          break;
+        const retryable = !passText && attempt === 1 && deadline - Date.now() > MIN_PASS_MS + 1_500;
+        if (retryable) {
+          await sleep(900);
+          continue;
         }
-        throw err;
+        break;
       }
 
-      await flush();
       if (cancelled) break;
+
+      if (passError) {
+        // Ran out of time mid-answer: keep the text and carry on in the same job
+        // when there is time, otherwise hand the answer back as unfinished.
+        if (isTimeout(passError) && passText) {
+          partial = true;
+          if (deadline - Date.now() > MIN_PASS_MS + 1_000) continue;
+          break;
+        }
+        if (isTimeout(passError) && full.length) {
+          partial = true;
+          break;
+        }
+        throw passError;
+      }
 
       const truncated = /max_tokens|MAX_TOKENS/i.test(finish);
       if (!truncated) break;
