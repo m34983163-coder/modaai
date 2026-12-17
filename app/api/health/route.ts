@@ -18,14 +18,39 @@ export async function GET() {
   const config = configSummary();
   let models: Record<string, unknown> = {};
   let live: Record<string, unknown>;
-  try {
+
+  // This page is used to check a deploy, so it must answer fast: the live model
+  // call is capped at three seconds and skipped entirely after that.
+  const check = async () => {
     const resolved = await resolveModels();
-    models = {
+    const report = {
       ...modelReport(resolved),
       preferredIgnored: !!resolved.preferred && !resolved.preferredUsable,
       discoveryError: resolved.error,
     };
-    live = await probe();
+    return { models: report, live: await probe() };
+  };
+
+  try {
+    const result = (await Promise.race([
+      check(),
+      new Promise((resolve) =>
+        setTimeout(
+          () =>
+            resolve({
+              models: { skipped: true },
+              live: {
+                ok: false,
+                reason: 'slow',
+                message: 'الفحص الحي للموديل خد أكتر من ٣ ثواني فاتخطى، عشان الصفحة تفتح بسرعة.',
+              },
+            }),
+          3_000,
+        ),
+      ),
+    ])) as { models: Record<string, unknown>; live: Record<string, unknown> };
+    models = result.models;
+    live = result.live;
   } catch (err: any) {
     live = { ok: false, reason: 'crash', message: String(err?.message || err).slice(0, 200) };
   }

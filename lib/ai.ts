@@ -20,6 +20,11 @@ const ANTHROPIC_FALLBACKS = ['claude-3-5-haiku-latest', 'claude-3-5-sonnet-lates
 
 const GEMINI_BASE = (process.env.GEMINI_BASE_URL || 'https://generativelanguage.googleapis.com').replace(/\/$/, '');
 const CACHE_MS = 30 * 60 * 1000;
+/**
+ * A model that has not produced a single word by now is treated as stalled and
+ * the next one is tried, instead of leaving the student on «يكتب».
+ */
+const FIRST_TOKEN_MS = 20_000;
 const COOLDOWN_MS = 3 * 60 * 1000;
 
 type Discovery = {
@@ -432,10 +437,34 @@ async function* geminiDeltas(opts: {
   for (const model of opts.models) {
     if (Date.now() > deadline) break;
 
+    // Tell the app which model is being tried, so it can say what is happening.
+    yield { model };
+
+    const control = new AbortController();
+    const parent = opts.signal;
+    const relay = () => control.abort();
+    if (parent) {
+      if (parent.aborted) control.abort();
+      else parent.addEventListener('abort', relay, { once: true });
+    }
+    let stalled = false;
+    const watchdog = setTimeout(() => {
+      stalled = true;
+      control.abort();
+    }, FIRST_TOKEN_MS);
+
     let res: Response;
     try {
-      res = await geminiCall({ ...opts, model, stream: true });
+      res = await geminiCall({ ...opts, model, stream: true, signal: control.signal });
     } catch (err: any) {
+      clearTimeout(watchdog);
+      parent?.removeEventListener('abort', relay);
+      if (stalled) {
+        lastStatus = 0;
+        lastError = 'stalled';
+        coolDown.set(model, Date.now() + COOLDOWN_MS);
+        continue;
+      }
       if (String(err?.name) === 'AbortError' || String(err?.name) === 'TimeoutError') throw err;
       lastStatus = 0;
       lastError = String(err?.message || err);
@@ -465,6 +494,7 @@ async function* geminiDeltas(opts: {
           if (Array.isArray(parts)) {
             for (const p of parts) {
               if (typeof p?.text === 'string' && p.text) {
+                if (!produced) clearTimeout(watchdog);
                 produced = true;
                 yield { text: p.text };
               }
@@ -480,10 +510,18 @@ async function* geminiDeltas(opts: {
       } catch (err: any) {
         streamError = err;
       }
+      clearTimeout(watchdog);
+      parent?.removeEventListener('abort', relay);
       if (!streamError) {
         if (usageTotal) yield { usage: { total: usageTotal } };
         if (finishReason) yield { finishReason };
         return;
+      }
+      if (stalled && !produced) {
+        lastStatus = 0;
+        lastError = 'stalled';
+        coolDown.set(model, Date.now() + COOLDOWN_MS);
+        continue;
       }
       if (produced) throw streamError;
       lastError = String(streamError?.message || streamError);
@@ -491,6 +529,8 @@ async function* geminiDeltas(opts: {
       continue; // nothing came out of this model, try the next one
     }
 
+    clearTimeout(watchdog);
+    parent?.removeEventListener('abort', relay);
     lastStatus = res.status;
     lastError = await res.text().catch(() => '');
     const busy = res.status === 503 || res.status === 429;
@@ -627,6 +667,8 @@ async function* openRouterDeltas(opts: {
     throw taggedError(res.status, body);
   }
 
+  yield { model: 'fallback' };
+
   let usageTotal = 0;
   let finish = '';
   for await (const payload of sseLines(res.body)) {
@@ -679,6 +721,8 @@ export type Delta = {
   text?: string;
   /** Set once, before the first token, when the free fallback served the answer. */
   via?: 'fallback';
+  /** Which model is being tried, so the app can show progress while it waits. */
+  model?: string;
   finishReason?: string;
   /** What the model says this request cost, input and output together. */
   usage?: { total: number };
@@ -689,6 +733,125 @@ export type Delta = {
  * which writes each delta to the job store so the answer keeps going even when
  * the browser that asked for it is gone.
  */
+/**
+ * Starts the answer on Gemini and, if no word has arrived after a few seconds,
+ * starts the same request on the free fallback in parallel. Whichever produces
+ * text first wins and the other is cancelled, so only one answer is written and
+ * only one is charged.
+ */
+async function* hedgedDeltas(
+  makePrimary: (signal: AbortSignal) => AsyncGenerator<Delta>,
+  makeFallback: (signal: AbortSignal) => AsyncGenerator<Delta>,
+  hedgeMs = 5_000,
+): AsyncGenerator<Delta> {
+  type Item = { text?: string; model?: string; usage?: number; finish?: string; error?: any; done?: boolean; from: 'p' | 'f' };
+  const queue: Item[] = [];
+  let wake: (() => void) | null = null;
+  const push = (item: Item) => {
+    queue.push(item);
+    const w = wake;
+    wake = null;
+    if (w) w();
+  };
+
+  const primaryCtrl = new AbortController();
+  const fallbackCtrl = new AbortController();
+  let winner: 'p' | 'f' | null = null;
+  let fallbackStarted = false;
+  let announcedFallback = false;
+
+  const pump = async (gen: AsyncGenerator<Delta>, from: 'p' | 'f') => {
+    try {
+      for await (const d of gen) {
+        push({
+          text: d.text,
+          model: d.model,
+          usage: d.usage?.total,
+          finish: d.finishReason,
+          from,
+        });
+      }
+    } catch (err) {
+      push({ error: err, from });
+    }
+    push({ done: true, from });
+  };
+
+  void pump(makePrimary(primaryCtrl.signal), 'p');
+
+  const timer = setTimeout(() => {
+    if (winner) return;
+    fallbackStarted = true;
+    void pump(makeFallback(fallbackCtrl.signal), 'f');
+  }, hedgeMs);
+
+  let finished = false;
+  while (!finished) {
+    if (!queue.length) {
+      await new Promise<void>((resolve) => {
+        wake = resolve;
+      });
+      continue;
+    }
+    const item = queue.shift()!;
+
+    if (item.text) {
+      if (!winner) {
+        winner = item.from;
+        clearTimeout(timer);
+        if (winner === 'f') {
+          primaryCtrl.abort();
+          fallbackStarted = true;
+        } else if (fallbackStarted) {
+          fallbackCtrl.abort();
+        }
+      }
+      if (item.from !== winner) continue;
+      if (winner === 'f' && !announcedFallback) {
+        announcedFallback = true;
+        yield { via: 'fallback' };
+      }
+      yield { text: item.text };
+      continue;
+    }
+
+    if (item.from !== winner && winner) continue;
+
+    if (item.model) {
+      if (item.from === 'f' && !announcedFallback) {
+        announcedFallback = true;
+        yield { via: 'fallback' };
+      }
+      yield { model: item.from === 'f' ? 'fallback' : item.model };
+      continue;
+    }
+    if (typeof item.usage === 'number') {
+      yield { usage: { total: item.usage } };
+      continue;
+    }
+    if (item.finish) {
+      yield { finishReason: item.finish };
+      continue;
+    }
+    if (item.error && !winner) {
+      clearTimeout(timer);
+      throw item.error;
+    }
+    if (item.done) {
+      if (!winner && !fallbackStarted) {
+        fallbackStarted = true;
+        void pump(makeFallback(fallbackCtrl.signal), 'f');
+        continue;
+      }
+      if (winner === item.from) {
+        clearTimeout(timer);
+        finished = true;
+      }
+    }
+  }
+  clearTimeout(timer);
+}
+
 export async function* answerDeltas(opts: {
   system: string;
   messages: ChatMsg[];
@@ -739,6 +902,44 @@ export async function* answerDeltas(opts: {
             maxTokens,
             signal: opts.signal,
           });
+  }
+
+  // With a fallback configured the two providers race from the start: Gemini
+  // first, the fallback only if Gemini is still silent a few seconds later.
+  if (primary && fallback) {
+    const gen = hedgedDeltas(
+      (signal) =>
+        resolved.provider === 'gemini'
+          ? geminiDeltas({
+              key: geminiKey()?.value || '',
+              models: resolved.models,
+              system: opts.system,
+              messages: opts.messages,
+              maxTokens,
+              signal,
+              deadline: opts.deadline,
+            })
+          : anthropicDeltas({
+              key: anthropicKey()?.value || '',
+              models: resolved.models,
+              system: opts.system,
+              messages: opts.messages,
+              maxTokens,
+              signal,
+            }),
+      (signal) =>
+        openRouterDeltas({
+          key: fallback.key,
+          base: fallback.base,
+          model: fallback.model,
+          system: opts.system,
+          messages: opts.messages,
+          maxTokens,
+          signal,
+        }),
+    );
+    for await (const delta of gen) yield delta;
+    return;
   }
 
   let produced = false;

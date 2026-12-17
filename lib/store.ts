@@ -18,6 +18,8 @@ export type JobMeta = {
   partial: boolean;
   /** True when this answer came from the free fallback provider. */
   fallback?: boolean;
+  /** Which model is being tried right now, so the app can say so. */
+  model?: string | null;
   at: number;
   startedAt: number;
 };
@@ -35,6 +37,8 @@ export type JobStore = {
   release(id: string): Promise<void>;
   append(id: string, text: string): Promise<void>;
   touch(id: string): Promise<void>;
+  /** Records which model is being tried, so the waiting screen can name it. */
+  note(id: string, patch: { model?: string }): Promise<void>;
   finish(
     id: string,
     patch: { status: JobStatus; error?: string | null; partial?: boolean; fallback?: boolean },
@@ -71,6 +75,7 @@ function parseMeta(raw: unknown): JobMeta {
       error: typeof parsed?.error === 'string' ? parsed.error : null,
       partial: !!parsed?.partial,
       fallback: !!parsed?.fallback,
+      model: typeof parsed?.model === 'string' ? parsed.model : null,
       at: Number(parsed?.at) || Date.now(),
       startedAt: Number(parsed?.startedAt) || Date.now(),
     };
@@ -131,6 +136,13 @@ function redisStore(cfg: KvConfig): JobStore {
       const meta = parseMeta(raw);
       meta.at = Date.now();
       if (meta.status !== 'running') return;
+      await save(id, meta);
+    },
+    async note(id, patch) {
+      const [raw] = await kvPipeline(cfg, [['GET', keyMeta(id)]]);
+      const meta = parseMeta(raw);
+      if (typeof patch.model === 'string') meta.model = patch.model;
+      meta.at = Date.now();
       await save(id, meta);
     },
     async finish(id, patch) {
@@ -237,6 +249,10 @@ function memoryStore(): JobStore {
       const job = ensure(id);
       job.lease = Date.now() + LEASE_SECONDS * 1000;
       if (job.meta.status === 'running') job.meta.at = Date.now();
+    },
+    async note(id, patch) {
+      const job = ensure(id);
+      if (typeof patch.model === 'string') job.meta.model = patch.model;
     },
     async finish(id, patch) {
       const job = ensure(id);

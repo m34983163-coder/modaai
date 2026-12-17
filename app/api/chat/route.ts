@@ -91,9 +91,20 @@ async function handle(req: Request) {
     typeof lastAssistant?.content === 'string' &&
     lastAssistant.content.length > 200;
 
+  // A silent attempt that the app cancelled and re-asked is not charged again.
+  const retryOf = typeof payload?.retryOf === 'string' ? payload.retryOf.replace(/[^a-zA-Z0-9]/g, '') : '';
+  let freeRetry = false;
+  if (retryOf && userId) {
+    const prev = await jobStore()
+      .getInput(retryOf)
+      .catch(() => null);
+    const owner = prev?.account?.userId;
+    if (prev && (owner === userId || !prev.account)) freeRetry = true;
+  }
+
   if (userId) {
     await registerUser(userId);
-    if (continuation) {
+    if (continuation || freeRetry) {
       account = undefined;
     } else {
       const reserve = await reserveAnswer(userId, chosen.id, { skipPersonal: coding });

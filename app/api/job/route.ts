@@ -58,6 +58,7 @@ export async function GET(req: Request) {
     error: snapshot.meta.error,
     partial: snapshot.meta.partial,
     fallback: !!snapshot.meta.fallback,
+    model: snapshot.meta.model || null,
     at: snapshot.meta.at,
     startedAt: snapshot.meta.startedAt,
   });

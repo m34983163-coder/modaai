@@ -88,6 +88,8 @@ export async function runJob(id: string, input: JobInput, opts?: { resume?: bool
   let cancelled = false;
   /** True when the free fallback produced this answer instead of Gemini. */
   let servedByFallback = false;
+  /** The model being tried right now, mirrored into the job so the app can say it. */
+  let currentModel = '';
   let resume = !!opts?.resume;
 
   if (resume) {
@@ -152,6 +154,10 @@ export async function runJob(id: string, input: JobInput, opts?: { resume?: bool
               buffer += ev.text;
             }
             if (ev.via === 'fallback') servedByFallback = true;
+            if (ev.model && ev.model !== currentModel) {
+              currentModel = ev.model;
+              void store.note(id, { model: currentModel }).catch(() => {});
+            }
             if (ev.usage?.total) tokens += ev.usage.total;
             if (ev.finishReason) finish = ev.finishReason;
 

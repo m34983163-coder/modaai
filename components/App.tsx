@@ -224,6 +224,12 @@ export default function App() {
   const [modelSheet, setModelSheet] = useState(false);
   const [modelUsage, setModelUsage] = useState<UsageEntry[] | null>(null);
   const [modelBusy, setModelBusy] = useState(false);
+  /** What the waiting bubble says while the model has not produced a word yet. */
+  const [slowNote, setSlowNote] = useState<{ msgId: string; text: string } | null>(null);
+  /** Bodies of running jobs, so a silent attempt can be re-asked without a re-type. */
+  const jobBodiesRef = useRef(new Map<string, Record<string, unknown>>());
+  /** Answers that already got one fresh automatic attempt after silence. */
+  const silenceRef = useRef(new Map<string, number>());
   const [uploading, setUploading] = useState(false);
   const [pending, setPending] = useState<PendingImage[]>([]);
   const [exporting, setExporting] = useState<string | null>(null);
@@ -795,10 +801,14 @@ export default function App() {
       let cursor = cursorsRef.current.get(jobId) ?? 0;
       let polls = 0;
       const pollStarted = Date.now();
+      let sawText = false;
+      let modelSeen: string | null = null;
+      const firstModel: { value: string | null } = { value: null };
       /** Ends the answer only after the text already received is on screen. */
       const settle = (opts: { error?: string | null; partial?: boolean; empty?: string; fallback?: boolean } = {}) => {
         flushReveal(convId, msgId);
         settleJob(convId, msgId, opts);
+        setSlowNote((note) => (note && note.msgId === msgId ? null : note));
         void loadModelUsage();
       };
       let lastProgress = Date.now();
@@ -862,6 +872,49 @@ export default function App() {
             cursorsRef.current.set(jobId, cursor);
             revealText(convId, msgId, chunks.join(''));
             lastProgress = Date.now();
+            if (!sawText) {
+              sawText = true;
+              setSlowNote(null);
+            }
+          }
+
+          // Still nothing to show? Say what is happening instead of leaving the
+          // bubble spinning in silence, and never let it spin forever.
+          if (!sawText) {
+            const sinceStart = Date.now() - pollStarted;
+            const model = typeof data.model === 'string' ? data.model : null;
+            if (model) {
+              if (!firstModel.value) firstModel.value = model;
+              modelSeen = model;
+            }
+            if (sinceStart > 5_000) {
+              const switched = !!firstModel.value && !!modelSeen && modelSeen !== firstModel.value;
+              setSlowNote({
+                msgId,
+                text: switched
+                  ? 'الموديل الأول مشغول، بجرب موديل تاني…'
+                  : 'الموديل مشغول، بجرب واحد تاني…',
+              });
+            }
+            if (sinceStart > 45_000) {
+              const retried = silenceRef.current.has(msgId);
+              if (!retried) {
+                silenceRef.current.set(msgId, Date.now());
+                setSlowNote({ msgId, text: 'الرد واقف من غير كلام، بجرب تاني من الأول…' });
+                const body = jobBodiesRef.current.get(jobId);
+                void fetch(`/api/job?id=${encodeURIComponent(jobId)}`, { method: 'POST' }).catch(() => {});
+                forgetJob(jobId);
+                if (body) void startJob(convId, msgId, { ...body, retryOf: jobId });
+                return;
+              }
+              setSlowNote(null);
+              const conv = convosRef.current.find((c) => c.id === convId);
+              const question = [...(conv?.messages || [])].reverse().find((m) => m.role === 'user');
+              settle({ error: 'الموديل مش بيرد دلوقتي. جرّب تاني بعد شوية.' });
+              if (question?.content) setDraft(question.content);
+              forgetJob(jobId);
+              return;
+            }
           }
           if (typeof data.at === 'number' && data.at > serverAt) serverAt = data.at;
 
@@ -974,6 +1027,7 @@ export default function App() {
       }
 
       const jobId = String(data.jobId);
+      jobBodiesRef.current.set(jobId, body);
       cursorsRef.current.set(jobId, 0);
       rememberJob({ convId, msgId: botId, jobId, at: Date.now() });
       setConvos((prev) =>
@@ -1648,6 +1702,10 @@ export default function App() {
                         </div>
                       )}
 
+                      {working && !msg.content && slowNote && slowNote.msgId === msg.id ? (
+                        <p className="slow-note">{slowNote.text}</p>
+                      ) : null}
+
                       {working && msg.content ? (
                         <div className="streaming-foot">
                           <span className="dots">
@@ -1670,7 +1728,13 @@ export default function App() {
                             {copied === msg.id ? <CheckIcon width={15} height={15} /> : <CopyIcon width={15} height={15} />}
                             {copied === msg.id ? 'اتنسخ' : 'نسخ'}
                           </button>
-                          {last ? (
+                          {msg.error && last ? (
+                            <button className="mini-btn accent" onClick={regenerate}>
+                              <RefreshIcon width={15} height={15} />
+                              جرّب تاني
+                            </button>
+                          ) : null}
+                          {!msg.error && last ? (
                             <button className="mini-btn" onClick={regenerate}>
                               <RefreshIcon width={15} height={15} />
                               إعادة التوليد
