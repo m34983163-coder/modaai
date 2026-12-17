@@ -49,9 +49,61 @@ export function anthropicKey() {
   return findKey(ANTHROPIC_KEYS);
 }
 
+/**
+ * The free fallback provider: any OpenAI-compatible endpoint, OpenRouter's free
+ * Nemotron by default. One key, one daily quota shared by both study models.
+ */
+export function fallbackConfig(): { key: string; base: string; model: string } | null {
+  const key = (process.env.OPENROUTER_API_KEY || process.env.FALLBACK_API_KEY || '').trim();
+  if (!key) return null;
+  const base = (process.env.FALLBACK_BASE_URL || 'https://openrouter.ai/api/v1').trim().replace(/\/$/, '');
+  const model = (process.env.FALLBACK_MODEL || 'nvidia/nemotron-3.5-super-vl:free').trim();
+  return { key, base, model };
+}
+
+/** An error that still carries the provider's HTTP status. */
+function taggedError(status: number, body: string): Error {
+  const err: any = new Error(describeError(status, body));
+  err.status = status;
+  err.body = (body || '').slice(0, 200);
+  return err;
+}
+
+/**
+ * Whether a failure is worth trying the free fallback for: the free quota ran
+ * out, the model was busy, the request was too big, or the network died. A
+ * refusal of the question itself and a rejected key are not.
+ */
+function fallbackWorthy(err: any): boolean {
+  if (!err || err.refusal) return false;
+  const status = Number(err?.status || 0);
+  if (!status) return true;
+  if (status === 413 || status === 429 || status === 503 || status === 500 || status === 502 || status === 504) return true;
+  return /quota|rate limit|exceed|busy|overload|الحصة|مشغول/.test(String(err?.message || ''));
+}
+
 export function preferredModel(): string | null {
   const raw = (process.env.AI_MODEL || process.env.GEMINI_MODEL || process.env.MODEL_NAME || '').trim();
   return raw || null;
+}
+
+/**
+ * Free-tier friendly order. Google's free tier gives the Flash-Lite models a
+ * much larger daily allowance than the full Flash models, so chat and code ask
+ * for Lite first and only fall through to Flash when Lite is busy or missing.
+ */
+const LITE_FIRST = [
+  'gemini-2.5-flash-lite',
+  'gemini-2.0-flash-lite',
+  'gemini-2.0-flash-lite-001',
+  'gemini-2.5-flash',
+  'gemini-2.0-flash',
+];
+
+function tier(name: string): number {
+  if (/lite/i.test(name)) return 0;
+  if (/flash/i.test(name)) return 1;
+  return 2;
 }
 
 /** Newer versions first, then the fast tiers, then everything else. */
@@ -131,8 +183,9 @@ export type Resolution = {
 };
 
 /** Order to try: the preferred model when it really exists, then the discovered fast ones. */
-export async function resolveModels(opts?: { speedFirst?: boolean }): Promise<Resolution> {
-  const speedFirst = !!opts?.speedFirst;
+export async function resolveModels(opts?: { speedFirst?: boolean; prefer?: 'lite' | 'best' | null }): Promise<Resolution> {
+  // 'lite' is the cheap model class (Rekoen), 'best' the strong one (Reko.vip).
+  const prefer: 'lite' | 'best' | null = opts?.prefer || (opts?.speedFirst ? 'lite' : null);
   const preferred = preferredModel();
   const g = geminiKey();
   const a = anthropicKey();
@@ -144,9 +197,13 @@ export async function resolveModels(opts?: { speedFirst?: boolean }): Promise<Re
     const discovered = found.models;
 
     if (!discovered.length) {
+      // The key may be fine even when listing models fails: try the known
+      // Lite-first order and let the retry chain drop whatever does not exist.
+      const known =
+        prefer === 'lite' ? LITE_FIRST : prefer === 'best' ? [...LITE_FIRST].reverse() : [preferred || LITE_FIRST[0], ...LITE_FIRST];
       return {
         provider: 'gemini',
-        models: preferred ? [preferred] : [],
+        models: Array.from(new Set(known.filter(Boolean) as string[])),
         discovered,
         preferred,
         preferredUsable: !!preferred,
@@ -158,13 +215,18 @@ export async function resolveModels(opts?: { speedFirst?: boolean }): Promise<Re
     // A model that answered "busy" a moment ago is left out of the pool until
     // its cooldown ends, so later requests do not pay the retries again.
     const pool = usable.length ? usable : discovered;
-    // Ordinary chat goes to the lightest model first; long-form work keeps the
-    // configured preference at the front.
-    const ordered = speedFirst
-      ? [...pool.filter((m) => /lite/i.test(m)), ...pool.filter((m) => !/lite/i.test(m))]
-      : pool;
+    // Rekoen asks for the light models first (on a free key that is the
+    // difference between 20 answers a day and hundreds); Reko.vip and coding
+    // mode ask for the strongest first, light models last as a safety net.
+    // Document work keeps the discovered order when no choice was made.
+    const ordered =
+      prefer === 'lite'
+        ? [...pool].sort((a, b) => tier(a) - tier(b) || scoreModel(b) - scoreModel(a))
+        : prefer === 'best'
+          ? [...pool].sort((a, b) => tier(b) - tier(a) || scoreModel(b) - scoreModel(a))
+          : pool;
     const order: string[] = [];
-    if (preferredUsable && !speedFirst && ordered.includes(preferred!)) order.push(preferred!);
+    if (preferredUsable && !prefer && ordered.includes(preferred!)) order.push(preferred!);
     for (const m of ordered) {
       if (!order.includes(m)) order.push(m);
     }
@@ -198,8 +260,14 @@ export async function resolveModels(opts?: { speedFirst?: boolean }): Promise<Re
 export function configSummary() {
   const g = geminiKey();
   const a = anthropicKey();
+  const f = fallbackConfig();
   const preferred = preferredModel();
   return {
+    fallbackArmed: !!f,
+    fallbackKeyVar: f ? 'OPENROUTER_API_KEY' : null,
+    fallbackKeyLength: f ? f.key.length : 0,
+    fallbackBase: f ? f.base : null,
+    fallbackModel: f ? f.model : null,
     geminiKeyVar: g ? g.name : null,
     geminiKeyLength: g ? g.value.length : 0,
     anthropicKeyVar: a ? a.name : null,
@@ -319,13 +387,29 @@ async function geminiCall(opts: {
     });
 
   let res = await send();
-  if (!res.ok && generationConfig.thinkingConfig) {
-    const first = await res.text().catch(() => '');
-    if (/thinking/i.test(first) || res.status === 400) {
+  if (!res.ok) {
+    // Read the reason without consuming the body the caller may still want.
+    const reason = await res
+      .clone()
+      .text()
+      .catch(() => '');
+    let retry = false;
+
+    // A model with a smaller output ceiling than the app asks for rejects the
+    // whole request; step the ceiling down instead of failing the answer.
+    const asked = Number(generationConfig.maxOutputTokens) || 0;
+    if (asked > 4096 && /maxOutputTokens|max_output_tokens|output token/i.test(reason)) {
+      generationConfig.maxOutputTokens = 4096;
+      retry = true;
+    }
+
+    if (generationConfig.thinkingConfig && (/thinking/i.test(reason) || res.status === 400)) {
       noThinking.add(opts.model);
       delete generationConfig.thinkingConfig;
-      res = await send();
+      retry = true;
     }
+
+    if (retry) res = await send();
   }
   return res;
 }
@@ -343,6 +427,7 @@ async function* geminiDeltas(opts: {
   let lastStatus = 0;
   let lastError = '';
   let sawBusy = false;
+  let usageTotal = 0;
 
   for (const model of opts.models) {
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -371,7 +456,9 @@ async function* geminiDeltas(opts: {
               continue;
             }
             if (data?.promptFeedback?.blockReason) {
-              throw new Error('الموديل رفض السؤال ده. جرّب تعيد صياغته.');
+              const refusal: any = new Error('الموديل رفض السؤال ده. جرّب تعيد صياغته.');
+              refusal.refusal = true;
+              throw refusal;
             }
             const parts = data?.candidates?.[0]?.content?.parts;
             if (Array.isArray(parts)) {
@@ -382,6 +469,10 @@ async function* geminiDeltas(opts: {
                 }
               }
             }
+            const meta = data?.usageMetadata;
+            if (meta && typeof meta.totalTokenCount === 'number' && meta.totalTokenCount > 0) {
+              usageTotal = meta.totalTokenCount;
+            }
             const reason = data?.candidates?.[0]?.finishReason;
             if (typeof reason === 'string' && reason) finishReason = reason;
           }
@@ -389,6 +480,7 @@ async function* geminiDeltas(opts: {
           streamError = err;
         }
         if (!streamError) {
+          if (usageTotal) yield { usage: { total: usageTotal } };
           if (finishReason) yield { finishReason };
           return;
         }
@@ -417,7 +509,7 @@ async function* geminiDeltas(opts: {
   }
 
   if (sawBusy && !lastStatus) lastStatus = 503;
-  throw new Error(describeError(lastStatus || 503, lastError));
+  throw taggedError(lastStatus || 503, lastError);
 }
 
 async function* anthropicDeltas(opts: {
@@ -465,7 +557,7 @@ async function* anthropicDeltas(opts: {
       lastStatus = res.status;
       lastBody = await res.text().catch(() => '');
       if (res.status === 404 || res.status === 429 || res.status === 503) continue;
-      throw new Error(describeError(res.status, lastBody));
+      throw taggedError(res.status, lastBody);
     }
     for await (const payload of sseLines(res.body)) {
       let data: any;
@@ -485,10 +577,91 @@ async function* anthropicDeltas(opts: {
     if (stopReason) yield { finishReason: stopReason };
     return;
   }
-  throw new Error(describeError(lastStatus || 503, lastBody));
+  throw taggedError(lastStatus || 503, lastBody);
+}
+
+/**
+ * One OpenAI-compatible streaming answer. Same Delta shape as Gemini, so the
+ * job runner does not care which provider produced the text.
+ */
+async function* openRouterDeltas(opts: {
+  key: string;
+  base: string;
+  model: string;
+  system: string;
+  messages: ChatMsg[];
+  maxTokens: number;
+  signal?: AbortSignal;
+}): AsyncGenerator<Delta> {
+  const messages = [
+    { role: 'system', content: [{ type: 'text', text: opts.system }] },
+    ...opts.messages.map((m) => {
+      const content: any[] = [];
+      if (m.content && m.content.trim()) content.push({ type: 'text', text: m.content });
+      for (const img of m.images || []) {
+        if (parseDataUrl(img)) content.push({ type: 'image_url', image_url: { url: img } });
+      }
+      if (!content.length) content.push({ type: 'text', text: ' ' });
+      return { role: m.role === 'assistant' ? 'assistant' : 'user', content };
+    }),
+  ];
+
+  const res = await fetch(`${opts.base}/chat/completions`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${opts.key}`,
+      'HTTP-Referer': 'https://modaai-delta.vercel.app',
+      'X-Title': 'RekoAi',
+    },
+    body: JSON.stringify({
+      model: opts.model,
+      messages,
+      max_tokens: opts.maxTokens,
+      temperature: 0.6,
+      stream: true,
+      stream_options: { include_usage: true },
+    }),
+    signal: opts.signal,
+  });
+
+  if (!res.ok || !res.body) {
+    const body = await res.text().catch(() => '');
+    throw taggedError(res.status, body);
+  }
+
+  let usageTotal = 0;
+  let finish = '';
+  for await (const payload of sseLines(res.body)) {
+    let data: any;
+    try {
+      data = JSON.parse(payload);
+    } catch {
+      continue;
+    }
+    if (data?.error) {
+      throw taggedError(Number(data.error?.code) || 502, JSON.stringify(data.error).slice(0, 200));
+    }
+    const choice = data?.choices?.[0];
+    const delta = choice?.delta;
+    const text =
+      typeof delta?.content === 'string'
+        ? delta.content
+        : Array.isArray(delta?.content)
+          ? delta.content.map((part: any) => (typeof part?.text === 'string' ? part.text : '')).join('')
+          : '';
+    if (text) yield { text };
+    if (typeof choice?.finish_reason === 'string' && choice.finish_reason) finish = choice.finish_reason;
+    const total = data?.usage?.total_tokens;
+    if (typeof total === 'number' && total > 0) usageTotal = total;
+  }
+
+  if (usageTotal) yield { usage: { total: usageTotal } };
+  if (finish) yield { finishReason: finish };
 }
 
 const DEMO_TEXT = [
+
   'الاشتقاق هو معدل التغير اللحظي، يعني إزاي الكمية بتتغير في لحظة معينة. ',
   '\n\n**الفكرة ببساطة**\n- لو y = x²، فسرعة التغير مش ثابتة.\n- المشتقة بتقولك ميل المماس عند أي نقطة.\n\n',
   '**الخطوات**\n1. اكتب الدالة.\n2. طبّق القاعدة: d/dx (xⁿ) = n·xⁿ⁻¹.\n3. بسّط الناتج.\n\n',
@@ -505,7 +678,14 @@ async function* demoDeltas(): AsyncGenerator<Delta> {
   yield { finishReason: 'STOP' };
 }
 
-export type Delta = { text?: string; finishReason?: string };
+export type Delta = {
+  text?: string;
+  /** Set once, before the first token, when the free fallback served the answer. */
+  via?: 'fallback';
+  finishReason?: string;
+  /** What the model says this request cost, input and output together. */
+  usage?: { total: number };
+};
 
 /**
  * The single place an answer is produced. Used by the background job runner,
@@ -518,7 +698,10 @@ export async function* answerDeltas(opts: {
   maxTokens?: number;
   signal?: AbortSignal;
   speedFirst?: boolean;
+  prefer?: 'lite' | 'best' | null;
   deadline?: number;
+  /** Set false to stay on the Gemini path only. */
+  allowFallback?: boolean;
 }): AsyncGenerator<Delta> {
   const maxTokens = opts.maxTokens || 3600;
 
@@ -527,42 +710,82 @@ export async function* answerDeltas(opts: {
     return;
   }
 
-  const resolved = await resolveModels({ speedFirst: opts.speedFirst });
+  const fallback = opts.allowFallback === false ? null : fallbackConfig();
+  const resolved = await resolveModels({ speedFirst: opts.speedFirst, prefer: opts.prefer });
+
+  let primary: AsyncGenerator<Delta> | null = null;
+  let primaryError: any = null;
+
   if (!resolved.provider) {
-    throw new Error(
+    primaryError = new Error(
       'مفيش مفتاح للموديل على السيرفر. ضيف GEMINI_API_KEY في إعدادات Vercel (Settings ← Environment Variables) واعمل Redeploy.',
     );
+  } else if (!resolved.models.length) {
+    primaryError = new Error(resolved.error || 'مش لاقي موديل متاح للمفتاح ده دلوقتي.');
+  } else {
+    primary =
+      resolved.provider === 'gemini'
+        ? geminiDeltas({
+            key: geminiKey()?.value || '',
+            models: resolved.models,
+            system: opts.system,
+            messages: opts.messages,
+            maxTokens,
+            signal: opts.signal,
+            deadline: opts.deadline,
+          })
+        : anthropicDeltas({
+            key: anthropicKey()?.value || '',
+            models: resolved.models,
+            system: opts.system,
+            messages: opts.messages,
+            maxTokens,
+            signal: opts.signal,
+          });
   }
-  if (!resolved.models.length) {
-    throw new Error(resolved.error || 'مش لاقي موديل متاح للمفتاح ده دلوقتي.');
-  }
-
-  const generator =
-    resolved.provider === 'gemini'
-      ? geminiDeltas({
-          key: geminiKey()?.value || '',
-          models: resolved.models,
-          system: opts.system,
-          messages: opts.messages,
-          maxTokens,
-          signal: opts.signal,
-          deadline: opts.deadline,
-        })
-      : anthropicDeltas({
-          key: anthropicKey()?.value || '',
-          models: resolved.models,
-          system: opts.system,
-          messages: opts.messages,
-          maxTokens,
-          signal: opts.signal,
-        });
 
   let produced = false;
-  for await (const delta of generator) {
-    if (delta.text) produced = true;
-    yield delta;
+  if (primary) {
+    try {
+      for await (const delta of primary) {
+        if (delta.text) produced = true;
+        yield delta;
+      }
+    } catch (err) {
+      // Never swap providers in the middle of an answer.
+      if (produced) throw err;
+      primaryError = err;
+    }
   }
-  if (!produced) throw new Error('الموديل رجع رد فاضي. جرّب تسأل تاني أو تقصّر السؤال.');
+
+  if (produced) return;
+
+  // Gemini could not start the answer: the free fallback takes this one over,
+  // and only for the failures that mean "busy or out of quota".
+  if (fallback && fallbackWorthy(primaryError)) {
+    let fallbackProduced = false;
+    try {
+      yield { via: 'fallback' };
+      for await (const delta of openRouterDeltas({
+        key: fallback.key,
+        base: fallback.base,
+        model: fallback.model,
+        system: opts.system,
+        messages: opts.messages,
+        maxTokens,
+        signal: opts.signal,
+      })) {
+        if (delta.text) fallbackProduced = true;
+        yield delta;
+      }
+    } catch {
+      // The fallback failed too: report the original reason, not a second one.
+    }
+    if (fallbackProduced) return;
+  }
+
+  if (primaryError) throw primaryError;
+  throw new Error('الموديل رجع رد فاضي. جرّب تسأل تاني أو تقصّر السؤال.');
 }
 
 export function readableError(err: any): string {
@@ -577,7 +800,40 @@ export function readableError(err: any): string {
 export async function probe(): Promise<Record<string, unknown>> {
   const resolved = await resolveModels();
   if (!resolved.provider) {
-    return { ok: false, reason: 'no-key', message: 'مفيش أي مفتاح موديل في متغيرات البيئة.' };
+    const f = fallbackConfig();
+    if (!f) return { ok: false, reason: 'no-key', message: 'مفيش أي مفتاح موديل في متغيرات البيئة.' };
+    try {
+      const res = await fetch(`${f.base}/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${f.key}` },
+        body: JSON.stringify({ model: f.model, max_tokens: 12, messages: [{ role: 'user', content: 'اكتب: تمام' }] }),
+      });
+      const body = await res.text();
+      if (res.ok) {
+        let reply = '';
+        try {
+          reply = JSON.parse(body)?.choices?.[0]?.message?.content || '';
+        } catch {
+          /* ignore */
+        }
+        return { ok: true, provider: 'fallback', model: f.model, reply: String(reply).trim().slice(0, 40) };
+      }
+      return {
+        ok: false,
+        reason: 'provider-error',
+        provider: 'fallback',
+        model: f.model,
+        message: describeError(res.status, body),
+        raw: body.slice(0, 160),
+      };
+    } catch (err: any) {
+      return {
+        ok: false,
+        reason: 'provider-error',
+        provider: 'fallback',
+        message: String(err?.message || err).slice(0, 160),
+      };
+    }
   }
   if (!resolved.models.length) {
     return { ok: false, reason: 'no-models', message: resolved.error || 'مفيش موديل متاح.' };

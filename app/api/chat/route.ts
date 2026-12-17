@@ -1,8 +1,10 @@
 import { cookies } from 'next/headers';
 import { after } from 'next/server';
-import { COOKIE_NAME, verifySession } from '@/lib/auth';
+import { COOKIE_NAME, readSession } from '@/lib/auth';
 import { UNLOCK_COOKIE, verifyUnlock } from '@/lib/unlock';
 import { buildSystemPrompt, sliceDoc, trimHistory, type ChatMsg, type Mode } from '@/lib/prompts';
+import { studyModel } from '@/lib/models';
+import { registerUser, reserveAnswer } from '@/lib/usage';
 import { parseDataUrl } from '@/lib/ai';
 import { JOB_BUDGET_MS, newJobId, runJob } from '@/lib/jobs';
 import { jobsArePersistent, jobStore } from '@/lib/store';
@@ -27,7 +29,9 @@ export async function POST(req: Request) {
 
 async function handle(req: Request) {
   const jar = await cookies();
-  if (!verifySession(jar.get(COOKIE_NAME)?.value)) return json({ error: 'unauthorized' }, 401);
+  const session = readSession(jar.get(COOKIE_NAME)?.value);
+  if (!session) return json({ error: 'unauthorized' }, 401);
+  const userId = session.userId;
 
   let payload: any;
   try {
@@ -71,6 +75,26 @@ async function handle(req: Request) {
   if (mode === 'code' && !verifyUnlock(jar.get(UNLOCK_COOKIE)?.value)) {
     return json({ error: 'locked', message: 'وضع البرمجة مقفول. افتحه بكود التفعيل الأول.' }, 403);
   }
+  // Coding mode always gets the strongest model and takes no personal share; it
+  // still draws from the project's daily budget for that model.
+  const coding = mode === 'code';
+  const chosen = coding ? studyModel('vip') : studyModel(payload?.model);
+  let account: { userId: string; model: typeof chosen.id; via: 'primary' | 'fallback' } | undefined;
+
+  if (userId) {
+    await registerUser(userId);
+    const reserve = await reserveAnswer(userId, chosen.id, { skipPersonal: coding });
+    if (!reserve.ok) {
+      const other = chosen.id === 'rekoen' ? 'Reko.vip' : 'Rekoen';
+      const message =
+        reserve.reason === 'project'
+          ? `خلصت حصة ${chosen.label} النهاردة لكل الناس. كمّل بكرة، أو جرّب ${other} لو لسه فيه حصة.`
+          : `خلصت حصتك النهاردة من ${chosen.label}. جرّب ${other}، أو كمّل بكرة.`;
+      return json({ error: 'quota', model: chosen.id, reason: reserve.reason, message }, 403);
+    }
+    account = { userId, model: chosen.id, via: reserve.via };
+  }
+
   const docName = typeof payload?.docName === 'string' && payload.docName ? payload.docName.slice(0, 120) : null;
   const docRaw = typeof payload?.docText === 'string' ? payload.docText : '';
   const docText = docRaw ? sliceDoc(docRaw, mode === 'chat' ? 14000 : 26000) : null;
@@ -87,9 +111,13 @@ async function handle(req: Request) {
   const input = {
     system,
     messages,
-    // A full answer, not a teaser: the budget is raised well past the old cap.
-    maxTokens: mode === 'chat' || mode === 'code' ? 4096 : 5120,
+    // A full answer, not a teaser. 8192 is the output ceiling of the flash
+    // models the app picks; a model with a smaller one is stepped down in
+    // lib/ai.ts rather than failing the request.
+    maxTokens: 8192,
     speedFirst: mode === 'chat' || mode === 'code',
+    prefer: chosen.prefer,
+    account,
   };
 
   const store = jobStore();

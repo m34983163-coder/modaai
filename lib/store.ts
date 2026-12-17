@@ -16,6 +16,8 @@ export type JobMeta = {
   status: JobStatus;
   error: string | null;
   partial: boolean;
+  /** True when this answer came from the free fallback provider. */
+  fallback?: boolean;
   at: number;
   startedAt: number;
 };
@@ -33,7 +35,10 @@ export type JobStore = {
   release(id: string): Promise<void>;
   append(id: string, text: string): Promise<void>;
   touch(id: string): Promise<void>;
-  finish(id: string, patch: { status: JobStatus; error?: string | null; partial?: boolean }): Promise<void>;
+  finish(
+    id: string,
+    patch: { status: JobStatus; error?: string | null; partial?: boolean; fallback?: boolean },
+  ): Promise<void>;
   read(id: string, cursor: number): Promise<JobSnapshot | null>;
   cancel(id: string): Promise<void>;
   isCancelled(id: string): Promise<boolean>;
@@ -65,6 +70,7 @@ function parseMeta(raw: unknown): JobMeta {
       status: parsed?.status === 'done' || parsed?.status === 'error' ? parsed.status : 'running',
       error: typeof parsed?.error === 'string' ? parsed.error : null,
       partial: !!parsed?.partial,
+      fallback: !!parsed?.fallback,
       at: Number(parsed?.at) || Date.now(),
       startedAt: Number(parsed?.startedAt) || Date.now(),
     };
@@ -135,6 +141,7 @@ function redisStore(cfg: KvConfig): JobStore {
         status: patch.status,
         error: patch.error ?? null,
         partial: !!patch.partial,
+        fallback: !!patch.fallback,
         at: Date.now(),
       };
       await save(id, next);
@@ -236,6 +243,7 @@ function memoryStore(): JobStore {
       job.meta.status = patch.status;
       job.meta.error = patch.error ?? null;
       job.meta.partial = !!patch.partial;
+      job.meta.fallback = !!patch.fallback;
       job.meta.at = Date.now();
     },
     async read(id, cursor) {

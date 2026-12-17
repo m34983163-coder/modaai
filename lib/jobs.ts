@@ -2,6 +2,8 @@ import crypto from 'crypto';
 import { answerDeltas, readableError } from './ai';
 import type { ChatMsg } from './prompts';
 import { jobStore } from './store';
+import { addFallbackAnswer, addUsage, refundAnswer } from './usage';
+import type { StudyModelId } from './models';
 
 /**
  * A background answer. The chat route starts one and returns its id at once;
@@ -14,6 +16,10 @@ export type JobInput = {
   messages: ChatMsg[];
   maxTokens: number;
   speedFirst: boolean;
+  /** Which class of model the student picked (Rekoen / Reko.vip / coding). */
+  prefer?: 'lite' | 'best' | null;
+  /** Whose daily allowance this answer is charged to, when it is charged. */
+  account?: { userId: string; model: StudyModelId; via?: 'primary' | 'fallback' };
 };
 
 /** How long one job may run. Kept under the route's maxDuration. */
@@ -60,8 +66,14 @@ export async function runJob(id: string, input: JobInput, opts?: { resume?: bool
 
   let full = '';
   let partial = false;
+  /** Tokens this answer actually cost, summed over every pass. */
+  let tokens = 0;
+  /** The very first write goes out at once so the answer starts on screen fast. */
+  let flushes = 0;
   let error: string | null = null;
   let cancelled = false;
+  /** True when the free fallback produced this answer instead of Gemini. */
+  let servedByFallback = false;
   let resume = !!opts?.resume;
 
   if (resume) {
@@ -94,6 +106,7 @@ export async function runJob(id: string, input: JobInput, opts?: { resume?: bool
         if (!buffer) return;
         const chunk = buffer;
         buffer = '';
+        flushes += 1;
         await store.append(id, chunk).catch(() => {});
       };
 
@@ -103,6 +116,7 @@ export async function runJob(id: string, input: JobInput, opts?: { resume?: bool
           messages,
           maxTokens: input.maxTokens,
           speedFirst: input.speedFirst,
+          prefer: input.prefer,
           signal,
           deadline,
         })) {
@@ -111,9 +125,14 @@ export async function runJob(id: string, input: JobInput, opts?: { resume?: bool
             full += ev.text;
             buffer += ev.text;
           }
+          if (ev.via === 'fallback') servedByFallback = true;
+          if (ev.usage?.total) tokens += ev.usage.total;
           if (ev.finishReason) finish = ev.finishReason;
 
-          if (buffer.length >= 48 || (buffer && Date.now() - lastFlush > 200)) {
+          // The browser reads the answer every couple of seconds, so writing to
+          // the store every 48 characters was pure overhead: one write per ~2s
+          // (or per 400 characters) is just as live and costs far less quota.
+          if (buffer && (flushes === 0 || buffer.length >= 400 || Date.now() - lastFlush > 2000)) {
             lastFlush = Date.now();
             await flush();
             if (await store.isCancelled(id).catch(() => false)) {
@@ -157,7 +176,28 @@ export async function runJob(id: string, input: JobInput, opts?: { resume?: bool
     await store.release(id).catch(() => {});
   }
 
+  // Charge the answer to the student's daily allowance once it is written.
+  if (tokens > 0 && input.account) {
+    await addUsage(input.account.userId, input.account.model, tokens).catch(() => {});
+  }
+
+  // The allowance reserved this answer on the Gemini side; if the fallback is
+  // what actually wrote it, give that back and count it on the fallback instead.
+  if (servedByFallback && input.account) {
+    if (input.account.via === 'primary') {
+      await refundAnswer(input.account.userId, input.account.model, { skipPersonal: false }).catch(() => {});
+    }
+    if (input.account.via !== 'fallback') {
+      await addFallbackAnswer().catch(() => {});
+    }
+  }
+
   await store
-    .finish(id, { status: error ? 'error' : 'done', error, partial: partial && !error })
+    .finish(id, {
+      status: error ? 'error' : 'done',
+      error,
+      partial: partial && !error,
+      fallback: servedByFallback,
+    })
     .catch(() => {});
 }

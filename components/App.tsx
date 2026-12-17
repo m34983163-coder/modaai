@@ -8,9 +8,18 @@ import { APP_VERSION, BUILD_DATE } from '@/lib/version';
 import PreviewModal from './PreviewModal';
 import type { CodeFile } from '@/lib/codefiles';
 import LevelSheet from './LevelSheet';
+import ModelSheet from './ModelSheet';
+import type { UsageEntry } from '@/lib/usage';
 import Home from './Home';
 import { LEVELS, TRACKS, getLevel, getTrack } from '@/lib/curriculum';
 import { PREFS_KEY, readProfile, writeProfile, type Profile } from '@/lib/profile';
+import {
+  isQuotaError,
+  loadConversations,
+  migrateLegacyConversations,
+  persistConversations,
+  storageEstimate,
+} from '@/lib/storage';
 import type { Conversation, Doc, Msg, Prefs } from '@/lib/types';
 import { exportImage, exportPdf } from '@/lib/export';
 import {
@@ -40,11 +49,10 @@ import {
   XIcon,
 } from './icons';
 
-const CONVOS_KEY = 'rekoai.convos.v1';
 const JOBS_KEY = 'rekoai.jobs.v1';
 const MAX_IMAGES = 4;
 const MAX_EDGE = 1600;
-const TARGET_CHARS = 700_000;
+const TARGET_CHARS = 420_000;
 
 type PendingImage = { id: string; name: string; dataUrl: string; kb: number };
 
@@ -63,13 +71,34 @@ async function prepareImage(file: File): Promise<string> {
   ctx.drawImage(bitmap, 0, 0, width, height);
   if (typeof (bitmap as any).close === 'function') (bitmap as any).close();
 
-  let quality = 0.86;
+  let quality = 0.82;
   let dataUrl = canvas.toDataURL('image/jpeg', quality);
   while (dataUrl.length > TARGET_CHARS && quality > 0.45) {
     quality -= 0.1;
     dataUrl = canvas.toDataURL('image/jpeg', quality);
   }
   return dataUrl;
+}
+
+function fmtBytes(bytes?: number | null): string {
+  if (!bytes || bytes <= 0) return '—';
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 1024) return `${(mb / 1024).toFixed(1)} جيجا`;
+  if (mb >= 10) return `${Math.round(mb)} ميجا`;
+  if (mb >= 1) return `${mb.toFixed(1)} ميجا`;
+  return `${Math.max(1, Math.round(bytes / 1024))} كيلو`;
+}
+
+/**
+ * A half-written answer can open a ** and never close it, which shows the raw
+ * marker. While the answer is streaming (or stopped short) the unpaired marker
+ * is hidden; the stored text is never touched.
+ */
+function tidyPartial(text: string): string {
+  const marks = text.match(/\*\*/g);
+  if (!marks || marks.length % 2 === 0) return text;
+  const at = text.lastIndexOf('**');
+  return at >= 0 ? text.slice(0, at) + text.slice(at + 2) : text;
 }
 
 const uid = () => Math.random().toString(36).slice(2, 9) + Date.now().toString(36).slice(-4);
@@ -166,6 +195,9 @@ const CHIPS_DOC = [
 
 type Mode = 'chat' | 'summary' | 'quiz' | 'plan' | 'code';
 
+type Invite = { slot: number; code: string | null; createdAt: number | null; usedAt: number | null };
+type InviteInfo = { remaining: number; total: number; stored: boolean };
+
 /** The app is four screens behind one bottom bar, plus the open chat itself. */
 type Tab = 'home' | 'chats' | 'library' | 'settings' | 'chat';
 
@@ -187,6 +219,9 @@ export default function App() {
 
   const [drawer, setDrawer] = useState(false);
   const [sheet, setSheet] = useState(false);
+  const [modelSheet, setModelSheet] = useState(false);
+  const [modelUsage, setModelUsage] = useState<UsageEntry[] | null>(null);
+  const [modelBusy, setModelBusy] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [pending, setPending] = useState<PendingImage[]>([]);
   const [exporting, setExporting] = useState<string | null>(null);
@@ -223,6 +258,19 @@ export default function App() {
   const stickRef = useRef(true);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** Text received but not shown yet, so an answer types out smoothly. */
+  const revealRef = useRef<Map<string, { queue: string; timer: ReturnType<typeof setInterval> | null }>>(new Map());
+  const convosRef = useRef<Conversation[]>([]);
+  /** The exact objects already written, so only changed chats are re-saved. */
+  const savedRef = useRef<Map<string, Conversation>>(new Map());
+  const lastFailRef = useRef(0);
+  const [usage, setUsage] = useState<{ usage: number; quota: number } | null>(null);
+  const [invites, setInvites] = useState<Invite[]>([]);
+  const [inviteInfo, setInviteInfo] = useState<InviteInfo | null>(null);
+  const [inviteBusy, setInviteBusy] = useState(false);
+  const [inviteMsg, setInviteMsg] = useState('');
+  const [inviteCopied, setInviteCopied] = useState<number | null>(null);
+  const [storageMsg, setStorageMsg] = useState('');
 
   const active = useMemo(() => convos.find((c) => c.id === activeId) || null, [convos, activeId]);
   /** True while the open conversation has an answer being written on the server. */
@@ -230,28 +278,199 @@ export default function App() {
   const level = getLevel(active?.levelId || prefs.levelId);
   const track = getTrack(active?.trackId ?? prefs.trackId);
 
-  useEffect(() => {
+  /**
+   * Writes conversations to IndexedDB. Only the chats that changed since the
+   * last write are touched, so streaming an answer does not rewrite the whole
+   * store, and a full disk is not hammered every 350ms.
+   */
+  const persistNow = useCallback(
+    async (list: Conversation[]) => {
+      const allIds = list.map((c) => c.id);
+      const changed = list.filter((c) => savedRef.current.get(c.id) !== c);
+      const sameIds = allIds.length === savedRef.current.size && allIds.every((id) => savedRef.current.has(id));
+      if (!changed.length && sameIds) return;
+      if (Date.now() - lastFailRef.current < 15000) return;
+      try {
+        await persistConversations(changed, allIds);
+        for (const conv of changed) savedRef.current.set(conv.id, conv);
+        for (const id of Array.from(savedRef.current.keys())) {
+          if (!allIds.includes(id)) savedRef.current.delete(id);
+        }
+      } catch (err) {
+        lastFailRef.current = Date.now();
+        if (isQuotaError(err)) {
+          setNotice(
+            'مساحة التخزين على الجهاز اتملت. امسح محادثة قديمة أو صور من محادثة (الإعدادات ← مساحة التخزين)، واللي على الشاشة هيتحفظ على طول.',
+          );
+        } else {
+          setNotice('مش قادر أحفظ المحادثة على الجهاز دلوقتي. اللي على الشاشة موجود، وجرّب تحدّث الصفحة بعد شوية.');
+        }
+      }
+    },
+    [setNotice],
+  );
+
+  /**
+   * The three invite links belong to this device's id. Linking it to the signed
+   * session happens once (the server never switches an id it already carries),
+   * and then the card can read its slots.
+   */
+  const loadInvites = useCallback(async () => {
     try {
-      const rawConvos = localStorage.getItem(CONVOS_KEY);
-      const rawPrefs = localStorage.getItem(PREFS_KEY);
+      const res = await fetch('/api/invites', { cache: 'no-store' });
+      if (res.status === 409) return;
+      const data: any = await res.json().catch(() => null);
+      if (data?.ok) {
+        setInvites(Array.isArray(data.invites) ? data.invites : []);
+        setInviteInfo({
+          remaining: Number(data.remaining) || 0,
+          total: Number(data.total) || 3,
+          stored: !!data.stored,
+        });
+      }
+    } catch {
+      /* the card keeps its last state */
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!profile) return;
+    let alive = true;
+    (async () => {
+      try {
+        const res = await fetch('/api/me', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ userId: profile.userId }),
+        });
+        const data: any = await res.json().catch(() => null);
+        if (alive && data?.ok && typeof data.userId === 'string' && data.userId !== profile.userId) {
+          // This session already carried an id (an older link on this phone).
+          setProfile(writeProfile({ ...profile, userId: data.userId }));
+          return;
+        }
+        if (alive) void loadInvites();
+      } catch {
+        /* offline: the card fills in when settings is opened again */
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [profile, loadInvites]);
+
+  const createInviteLink = useCallback(async () => {
+    if (inviteBusy) return;
+    setInviteBusy(true);
+    setInviteMsg('');
+    try {
+      const res = await fetch('/api/invites', { method: 'POST' });
+      const data: any = await res.json().catch(() => null);
+      if (res.ok && data?.ok) {
+        await loadInvites();
+      } else {
+        setInviteMsg(String(data?.message || 'مش قادر أعمل دعوة دلوقتي. جرّب تاني.'));
+      }
+    } catch {
+      setInviteMsg('النت واقع. جرّب تاني.');
+    } finally {
+      setInviteBusy(false);
+    }
+  }, [inviteBusy, loadInvites]);
+
+  const inviteLink = useCallback((code: string) => {
+    const origin = typeof window !== 'undefined' ? window.location.origin : '';
+    return `${origin}/?invite=${encodeURIComponent(code)}`;
+  }, []);
+
+  const shareInvite = useCallback(
+    (code: string) => {
+      const text = `جرّب RekoAi، مساعد دراسي بالذكاء الاصطناعي. افتح اللينك ده وهتدخل على طول: ${inviteLink(code)}`;
+      window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank', 'noopener');
+    },
+    [inviteLink],
+  );
+
+  const copyInvite = useCallback(
+    async (code: string, slot: number) => {
+      try {
+        await navigator.clipboard.writeText(inviteLink(code));
+        setInviteCopied(slot);
+        setTimeout(() => setInviteCopied(null), 1600);
+      } catch {
+        setInviteMsg('النسخ مش شغال على المتصفح ده. اضغط مطول على اللينك وانسخه.');
+      }
+    },
+    [inviteLink],
+  );
+
+  const refreshUsage = useCallback(async () => {
+    setUsage(await storageEstimate());
+  }, []);
+
+  /** The escape hatch when the device is full: keep the open chat, drop the rest. */
+  const clearOldChats = useCallback(async () => {
+    const keepId = activeId || convos[0]?.id || '';
+    const others = convos.filter((c) => c.id !== keepId);
+    if (!others.length) {
+      setStorageMsg('مفيش محادثات قديمة تتشال.');
+      return;
+    }
+    if (typeof window !== 'undefined' && !window.confirm(`هتمسح ${others.length} محادثة قديمة، والمحادثة المفتوحة هتفضل. تمام؟`)) {
+      return;
+    }
+    const kept = convos.filter((c) => c.id === keepId);
+    setConvos(kept);
+    lastFailRef.current = 0;
+    await persistNow(kept);
+    await refreshUsage();
+    setStorageMsg('اتمسحت المحادثات القديمة، والمساحة فضيت.');
+  }, [activeId, convos, persistNow, refreshUsage]);
+
+  useEffect(() => {
+    let alive = true;
+    (async () => {
       let loaded: Conversation[] = [];
-      if (rawConvos) {
-        const parsed = JSON.parse(rawConvos);
-        if (Array.isArray(parsed)) {
-          loaded = parsed.filter((c: any) => c && c.id && Array.isArray(c.messages));
+      try {
+        loaded = await loadConversations();
+        // v11 kept everything in localStorage. The move runs whenever that old
+        // copy is still there (not only on an empty store), and the old key is
+        // deleted only after the new copy is written.
+        const legacy = await migrateLegacyConversations();
+        if (legacy.conversations?.length) {
+          const merged = new Map<string, Conversation>();
+          for (const conv of loaded) merged.set(conv.id, conv);
+          for (const conv of legacy.conversations) merged.set(conv.id, conv);
+          loaded = Array.from(merged.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+          if (!legacy.migrated) {
+            setNotice('محادثاتك القديمة لسه في مكانها، ومقدرتش أنقلها للمخزن الجديد. جرّب تفضى مساحة وتحدّث الصفحة.');
+          }
         }
+      } catch {
+        setNotice('المتصفح مش بيسمح بالحفظ على الجهاز دلوقتي. التطبيق شغال، بس المحادثات مش هتتحفظ بعد ما تقفل الصفحة.');
       }
-      let loadedPrefs: Prefs = { levelId: 'g3', trackId: null };
-      if (rawPrefs) {
-        const p = JSON.parse(rawPrefs);
-        if (p && typeof p.levelId === 'string') {
-          loadedPrefs = {
-            levelId: p.levelId,
-            trackId: p.trackId ?? null,
-            mode: p.mode === 'coding' ? 'coding' : 'study',
-          };
+
+      let loadedPrefs: Prefs = { levelId: 'g3', trackId: null, mode: 'study' };
+      try {
+        const rawPrefs = localStorage.getItem(PREFS_KEY);
+        if (rawPrefs) {
+          const p = JSON.parse(rawPrefs);
+          if (p && typeof p.levelId === 'string') {
+            loadedPrefs = {
+              levelId: p.levelId,
+              trackId: p.trackId ?? null,
+              mode: p.mode === 'coding' ? 'coding' : 'study',
+            };
+          }
         }
+      } catch {
+        /* keep the defaults */
       }
+
+      if (!alive) return;
+      const saved = new Map<string, Conversation>();
+      for (const conv of loaded) saved.set(conv.id, conv);
+      savedRef.current = saved;
       setPrefs(loadedPrefs);
       if (loaded.length) {
         setConvos(loaded);
@@ -261,16 +480,19 @@ export default function App() {
         setConvos([first]);
         setActiveId(first.id);
       }
-    } catch {
-      const first = makeConversation('g3', null, null);
-      setConvos([first]);
-      setActiveId(first.id);
-    }
-    setReady(true);
-  }, []);
+      setReady(true);
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [setNotice]);
 
   useEffect(() => {
-    setProfile(readProfile());
+    const saved = readProfile();
+    if (!saved) return;
+    // An older profile has no device id: mint one now, it is what the three
+    // invite links belong to.
+    setProfile(saved.userId ? saved : writeProfile(saved));
   }, []);
 
   // The settings form starts from what signup saved, falling back to the level
@@ -286,22 +508,55 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [profile]);
 
+  // Prefs are a few bytes: localStorage is fine for them.
   useEffect(() => {
+    if (!ready) return;
+    try {
+      localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+    } catch {
+      /* a convenience only */
+    }
+  }, [prefs, ready]);
+
+  useEffect(() => {
+    convosRef.current = convos;
     if (!ready) return;
     if (saveTimer.current) clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(() => {
-      try {
-        const trimmed = convos.slice(0, 60).map((c) => ({
-          ...c,
-          messages: c.messages.map((m, i) => (m.images && i < c.messages.length - 6 ? { ...m, images: undefined } : m)),
-        }));
-        localStorage.setItem(CONVOS_KEY, JSON.stringify(trimmed));
-        localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
-      } catch {
-        setNotice('مساحة التخزين على الجهاز اتملت. امسح محادثة قديمة.');
-      }
+      void persistNow(convosRef.current);
     }, 350);
-  }, [convos, prefs, ready]);
+    return () => {
+      if (saveTimer.current) clearTimeout(saveTimer.current);
+    };
+  }, [convos, ready, persistNow]);
+
+  // Leaving the page (or locking the phone) still saves what is on screen.
+  useEffect(() => {
+    const save = () => {
+      if (saveTimer.current) clearTimeout(saveTimer.current);
+      void persistNow(convosRef.current);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') save();
+    };
+    window.addEventListener('pagehide', save);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('pagehide', save);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [persistNow]);
+
+  useEffect(() => {
+    void refreshUsage();
+  }, [refreshUsage]);
+
+  useEffect(() => {
+    if (tab === 'settings') {
+      void refreshUsage();
+      void loadInvites();
+    }
+  }, [tab, refreshUsage, loadInvites]);
 
   // Back from a closed tab, a locked phone or a reload: pick up any answer the
   // server is still writing (or already finished) instead of losing it.
@@ -409,8 +664,82 @@ export default function App() {
     );
   }, []);
 
+  /**
+   * The server is read every couple of seconds now, so a poll can hand over a
+   * few hundred characters at once. They are typed out locally instead of
+   * appearing as a jump, and the whole queue is flushed the moment the answer
+   * finishes so the tail is never held back.
+   */
+  const revealText = useCallback(
+    (convId: string, msgId: string, text: string) => {
+      if (!text) return;
+      const entry = revealRef.current.get(msgId) || { queue: '', timer: null };
+      entry.queue += text;
+      revealRef.current.set(msgId, entry);
+      if (entry.timer) return;
+      entry.timer = setInterval(() => {
+        const current = revealRef.current.get(msgId);
+        if (!current) return;
+        if (!current.queue) {
+          if (current.timer) clearInterval(current.timer);
+          current.timer = null;
+          return;
+        }
+        // Drain in roughly two seconds whatever the size of the chunk.
+        const take = Math.max(1, Math.ceil(current.queue.length / 44));
+        const piece = current.queue.slice(0, take);
+        current.queue = current.queue.slice(take);
+        appendToMessage(convId, msgId, piece);
+      }, 45);
+    },
+    [appendToMessage],
+  );
+
+  const flushReveal = useCallback(
+    (convId: string, msgId: string) => {
+      const current = revealRef.current.get(msgId);
+      if (!current) return;
+      if (current.timer) clearInterval(current.timer);
+      if (current.queue) appendToMessage(convId, msgId, current.queue);
+      revealRef.current.delete(msgId);
+    },
+    [appendToMessage],
+  );
+
+  useEffect(
+    () => () => {
+      for (const entry of revealRef.current.values()) {
+        if (entry.timer) clearInterval(entry.timer);
+      }
+      revealRef.current.clear();
+    },
+    [],
+  );
+
+  /** Today's answers left on each study model, straight from the server. */
+  const loadModelUsage = useCallback(async () => {
+    setModelBusy(true);
+    try {
+      const res = await fetch('/api/usage', { cache: 'no-store' });
+      const data: any = await res.json().catch(() => null);
+      if (res.ok && Array.isArray(data?.models)) setModelUsage(data.models as UsageEntry[]);
+    } catch {
+      /* keep whatever we showed last */
+    } finally {
+      setModelBusy(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadModelUsage();
+  }, [loadModelUsage]);
+
   const settleJob = useCallback(
-    (convId: string, msgId: string, opts: { error?: string | null; partial?: boolean; empty?: string } = {}) => {
+    (
+      convId: string,
+      msgId: string,
+      opts: { error?: string | null; partial?: boolean; empty?: string; fallback?: boolean } = {},
+    ) => {
       setConvos((prev) =>
         prev.map((c) => {
           if (c.id !== convId) return c;
@@ -427,7 +756,12 @@ export default function App() {
                   error: !had,
                 };
               }
-              return { ...m, partial: !!opts.partial, content: m.content || opts.empty || '' };
+              return {
+                ...m,
+                partial: !!opts.partial,
+                fallback: opts.fallback ?? m.fallback,
+                content: m.content || opts.empty || '',
+              };
             }),
             updatedAt: Date.now(),
           };
@@ -447,6 +781,13 @@ export default function App() {
       if (pollsRef.current.has(jobId)) return;
       pollsRef.current.add(jobId);
       let cursor = cursorsRef.current.get(jobId) ?? 0;
+      let polls = 0;
+      /** Ends the answer only after the text already received is on screen. */
+      const settle = (opts: { error?: string | null; partial?: boolean; empty?: string; fallback?: boolean } = {}) => {
+        flushReveal(convId, msgId);
+        settleJob(convId, msgId, opts);
+        void loadModelUsage();
+      };
       let lastProgress = Date.now();
       let serverAt = Date.now();
       let failures = 0;
@@ -455,7 +796,7 @@ export default function App() {
         while (mountedRef.current) {
           const stopAt = stopRef.current.get(jobId);
           if (stopAt && Date.now() - stopAt > 9000) {
-            settleJob(convId, msgId, { empty: 'الرد اتوقف.' });
+            settle({ empty: 'الرد اتوقف.' });
             forgetJob(jobId);
             return;
           }
@@ -470,7 +811,7 @@ export default function App() {
           if (!res) {
             failures += 1;
             if (failures > 40) {
-              settleJob(convId, msgId, { error: 'النت قطع والرد مش راجع. جرّب تسأل تاني.' });
+              settle({ error: 'النت قطع والرد مش راجع. جرّب تسأل تاني.' });
               forgetJob(jobId);
               return;
             }
@@ -484,7 +825,7 @@ export default function App() {
             return;
           }
           if (res.status === 404) {
-            settleJob(convId, msgId, { error: 'الرد مش موجود على السيرفر دلوقتي. جرّب تسأل تاني.' });
+            settle({ error: 'الرد مش موجود على السيرفر دلوقتي. جرّب تسأل تاني.' });
             forgetJob(jobId);
             return;
           }
@@ -499,21 +840,22 @@ export default function App() {
           if (chunks.length) {
             cursor = Number(data.cursor) || cursor;
             cursorsRef.current.set(jobId, cursor);
-            appendToMessage(convId, msgId, chunks.join(''));
+            revealText(convId, msgId, chunks.join(''));
             lastProgress = Date.now();
           }
           if (typeof data.at === 'number' && data.at > serverAt) serverAt = data.at;
 
           if (data.status === 'done') {
-            settleJob(convId, msgId, {
+            settle({
               partial: !!data.partial,
+              fallback: !!data.fallback,
               empty: stopRef.current.has(jobId) ? 'الرد اتوقف.' : 'مفيش رد وصل. جرّب تسأل تاني.',
             });
             forgetJob(jobId);
             return;
           }
           if (data.status === 'error') {
-            settleJob(convId, msgId, { error: String(data.error || 'حصلت مشكلة في الرد.') });
+            settle({ error: String(data.error || 'حصلت مشكلة في الرد.') });
             forgetJob(jobId);
             return;
           }
@@ -521,24 +863,27 @@ export default function App() {
           // The server refreshes its heartbeat while it works; if that stops,
           // the instance running the answer is gone.
           if (Date.now() - serverAt > 45000) {
-            settleJob(convId, msgId, { error: 'الرد اتقطع قبل ما يخلص. جرّب تسأل تاني.' });
+            settle({ error: 'الرد اتقطع قبل ما يخلص. جرّب تسأل تاني.' });
             forgetJob(jobId);
             return;
           }
           if (Date.now() - lastProgress > 240000) {
-            settleJob(convId, msgId, { error: 'الرد خد وقت طويل جدًا. جرّب تسأل تاني.' });
+            settle({ error: 'الرد خد وقت طويل جدًا. جرّب تسأل تاني.' });
             forgetJob(jobId);
             return;
           }
 
-          await sleep(550);
+          // Two quick reads so the first words land fast, then a calm cadence:
+          // a quarter of the requests, and the typing effect keeps it live.
+          polls += 1;
+          await sleep(polls <= 2 ? 900 : 2500);
         }
       } finally {
         pollsRef.current.delete(jobId);
         stopRef.current.delete(jobId);
       }
     },
-    [appendToMessage, router, settleJob],
+    [flushReveal, revealText, router, settleJob],
   );
 
   const startJob = useCallback(
@@ -548,7 +893,10 @@ export default function App() {
         res = await fetch('/api/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
+          body: JSON.stringify({
+            ...body,
+            model: prefs.mode === 'coding' ? undefined : prefs.model || 'rekoen',
+          }),
         });
       } catch {
         settleJob(convId, botId, { error: 'الطلب مش وصل للسيرفر (شبكة أو حجب). اتأكد من النت وجرّب تاني.' });
@@ -562,6 +910,15 @@ export default function App() {
 
       if (res.status === 403) {
         const blocked: any = await res.json().catch(() => null);
+        if (blocked?.error === 'quota') {
+          setModelUsage(null);
+          void loadModelUsage();
+          settleJob(convId, botId, {
+            error: String(blocked?.message || 'خلصت حصتك النهاردة. جرّب الموديل التاني، أو كمّل بكرة.'),
+          });
+          setModelSheet(true);
+          return;
+        }
         if (blocked?.error === 'locked') {
           setUnlocked(false);
           setPrefs((p) => ({ ...p, mode: 'study' }));
@@ -588,7 +945,7 @@ export default function App() {
       );
       void pollJob(convId, jobId, botId);
     },
-    [pollJob, router, settleJob],
+    [loadModelUsage, pollJob, prefs.mode, prefs.model, router, settleJob],
   );
 
   const stop = useCallback(() => {
@@ -675,9 +1032,49 @@ export default function App() {
     });
   }, [active, prefs.mode, startJob]);
 
+  /**
+   * A capped answer is continued into the same message: the partial text goes
+   * back to the model as the turn it should carry on from, and the stream is
+   * appended where it stopped. If it caps again the button stays.
+   */
   const continueAnswer = useCallback(() => {
-    send('كمّل الرد من حيث ما وقفت بالظبط، من غير ما تعيد أي حاجة اتقالت ومن غير مقدمة.');
-  }, [send]);
+    if (!active || active.pending) return;
+    const msgs = active.messages;
+    const last = msgs[msgs.length - 1];
+    if (!last || last.role !== 'assistant' || !last.content.trim()) return;
+
+    // The server keeps 6000 characters of each turn, so send the end of the
+    // answer (where it stopped) rather than a cut-off beginning.
+    const tail = last.content.length > 5000 ? `…\n${last.content.slice(-5000)}` : last.content;
+    const instruction = 'كمّل الرد من حيث ما وقفت بالظبط، من غير ما تعيد أي حاجة اتقالت ومن غير مقدمة.';
+    const history = [
+      ...msgs.slice(0, -1).map((m) => ({ role: m.role, content: m.content, images: m.images })),
+      { role: 'assistant' as const, content: tail },
+      { role: 'user' as const, content: instruction },
+    ];
+
+    stickRef.current = true;
+    setConvos((prev) =>
+      prev.map((c) =>
+        c.id === active.id
+          ? {
+              ...c,
+              messages: c.messages.map((m) => (m.id === last.id ? { ...m, partial: false } : m)),
+              updatedAt: Date.now(),
+            }
+          : c,
+      ),
+    );
+
+    void startJob(active.id, last.id, {
+      mode: prefs.mode === 'coding' ? 'code' : 'chat',
+      messages: history,
+      levelId: active.levelId,
+      trackId: active.trackId,
+      docName: active.doc?.name ?? null,
+      docText: active.doc?.text ?? null,
+    });
+  }, [active, prefs.mode, startJob]);
 
   const newChat = useCallback(() => {
     const doc = active?.doc ?? convos.find((c) => c.doc)?.doc ?? null;
@@ -1168,7 +1565,7 @@ export default function App() {
                     <div className="bot-body">
                       {msg.content ? (
                         <Markdown
-                          text={msg.content}
+                          text={working || msg.partial ? tidyPartial(msg.content) : msg.content}
                           id={`md-${msg.id}`}
                           live={working && last}
                           onPreview={(files, name) => setPreview({ files, name })}
@@ -1196,8 +1593,13 @@ export default function App() {
                         </div>
                       ) : null}
 
+                      {msg.content && !working && msg.partial && last ? (
+                        <p className="partial-note">الرد طويل ووقف عند حد الطول. دوس «كمّل الرد» وأنا أكمل من نفس المكان.</p>
+                      ) : null}
+
                       {msg.content && !working ? (
                         <div className="msg-actions">
+                          {msg.fallback ? <span className="fallback-chip">احتياطي</span> : null}
                           <button className="mini-btn" onClick={() => copy(msg.content, msg.id)}>
                             {copied === msg.id ? <CheckIcon width={15} height={15} /> : <CopyIcon width={15} height={15} />}
                             {copied === msg.id ? 'اتنسخ' : 'نسخ'}
@@ -1269,6 +1671,26 @@ export default function App() {
             >
               دراسة
             </button>
+            {!coding ? (
+              <button
+                type="button"
+                className="model-chip"
+                onClick={() => {
+                  setModelSheet(true);
+                  void loadModelUsage();
+                }}
+              >
+                <SparkIcon width={13} height={13} />
+                <span dir="ltr">{prefs.model === 'vip' ? 'Reko.vip' : 'Rekoen'}</span>
+                <span className="model-chip-left">
+                  {(() => {
+                    const entry = modelUsage?.find((item) => item.id === (prefs.model || 'rekoen'));
+                    if (!entry) return '…';
+                    return entry.locked ? 'خلص النهاردة' : `فاضل ${entry.left}`;
+                  })()}
+                </span>
+              </button>
+            ) : null}
             <button
               type="button"
               className={`premium-tab ${coding ? 'on' : ''} ${unlocked ? 'is-unlocked' : ''}`}
@@ -1553,6 +1975,97 @@ export default function App() {
                 </div>
               </div>
 
+              <div className="set-card plain storage-card">
+                <div className="set-card-head">مساحة التخزين</div>
+                <p className="set-card-sub">
+                  محادثاتك وصورك محفوظة على الجهاز ده بس، مش على السيرفر.
+                  {usage ? ` المستخدم ${fmtBytes(usage.usage)} من ${fmtBytes(usage.quota)}.` : ''}
+                </p>
+                {usage && usage.quota > 0 ? (
+                  <div className="storage-bar" aria-hidden="true">
+                    <span style={{ width: `${Math.min(100, Math.max(2, (usage.usage / usage.quota) * 100))}%` }} />
+                  </div>
+                ) : null}
+                <div className="set-card-actions">
+                  <button className="set-btn ghost" onClick={() => void clearOldChats()}>
+                    امسح المحادثات القديمة
+                  </button>
+                </div>
+                {storageMsg ? <p className="data-msg">{storageMsg}</p> : null}
+              </div>
+
+              <div className="set-card plain invites-card">
+                <div className="set-card-head">
+                  الدعوات
+                  <span className="set-badge invites-left">
+                    {inviteInfo ? `فاضل ${inviteInfo.remaining} من ${inviteInfo.total}` : '…'}
+                  </span>
+                </div>
+                <p className="set-card-sub">
+                  كل واحد جوه التطبيق عنده ٣ دعوات بس. اللي يفتح اللينك بيدخل على طول من غير كود، وكل دعوة بتشتغل لشخص
+                  واحد.
+                </p>
+                <div className="invite-list">
+                  {invites.length
+                    ? invites.map((item) => (
+                        <div
+                          key={item.slot}
+                          className={`invite-row ${item.code ? (item.usedAt ? 'used' : 'free') : 'empty'}`}
+                        >
+                          <span className="invite-num">{item.slot}</span>
+                          {item.code ? (
+                            <>
+                              <span className="invite-code" dir="ltr">
+                                {item.code}
+                              </span>
+                              {item.usedAt ? (
+                                <span className="invite-state">
+                                  اتستخدمت · {new Date(item.usedAt).toLocaleDateString('ar-EG')}
+                                </span>
+                              ) : (
+                                <span className="invite-actions">
+                                  <button type="button" className="invite-btn wa" onClick={() => shareInvite(item.code!)}>
+                                    واتساب
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="invite-btn"
+                                    onClick={() => void copyInvite(item.code!, item.slot)}
+                                  >
+                                    {inviteCopied === item.slot ? 'اتنسخ' : 'نسخ'}
+                                  </button>
+                                </span>
+                              )}
+                            </>
+                          ) : (
+                            <span className="invite-state">فاضية</span>
+                          )}
+                        </div>
+                      ))
+                    : [1, 2, 3].map((slot) => (
+                        <div key={slot} className="invite-row empty">
+                          <span className="invite-num">{slot}</span>
+                          <span className="invite-state">فاضية</span>
+                        </div>
+                      ))}
+                </div>
+                {inviteInfo && inviteInfo.remaining > 0 ? (
+                  <div className="set-card-actions">
+                    <button type="button" className="set-btn" onClick={() => void createInviteLink()} disabled={inviteBusy}>
+                      {inviteBusy ? 'بيعمل الدعوة…' : 'اعمل دعوة جديدة'}
+                    </button>
+                  </div>
+                ) : (
+                  <p className="invite-done">خلصت التلات دعوات. مفيش دعوات جديدة تتبعت.</p>
+                )}
+                {inviteMsg ? <p className="data-msg">{inviteMsg}</p> : null}
+                {inviteInfo && !inviteInfo.stored ? (
+                  <p className="set-note">
+                    الدعوات محفوظة على السيرفر الشغال بس. ضيف KV_REST_API_URL و KV_REST_API_TOKEN عشان تفضل دايمة.
+                  </p>
+                ) : null}
+              </div>
+
               <button className="set-row" onClick={() => setSheet(true)}>
                 <span className="set-icon" aria-hidden="true">
                   <BookIcon width={18} height={18} />
@@ -1630,6 +2143,18 @@ export default function App() {
           </button>
         </nav>
       </main>
+
+      <ModelSheet
+        open={modelSheet}
+        choice={prefs.model || 'rekoen'}
+        usage={modelUsage}
+        loading={modelBusy}
+        onPick={(id) => {
+          setPrefs((p) => ({ ...p, model: id === 'vip' ? 'vip' : 'rekoen' }));
+          setModelSheet(false);
+        }}
+        onClose={() => setModelSheet(false)}
+      />
 
       <LevelSheet
         open={sheet}

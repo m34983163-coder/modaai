@@ -4,7 +4,7 @@ import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { Logo, SparkIcon } from './icons';
 import SupportCard from './SupportCard';
-import { applyLevel, readProfile, writeProfile } from '@/lib/profile';
+import { applyLevel, makeUserId, readProfile, writeProfile } from '@/lib/profile';
 import { LEVELS, TRACKS, getLevel } from '@/lib/curriculum';
 
 const AGE_MIN = 10;
@@ -19,6 +19,22 @@ export default function Login() {
   const [trackId, setTrackId] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  /** True when this screen was opened from a shared invite link. */
+  const [fromLink, setFromLink] = useState(false);
+
+  // ?invite=<code> is what a shared link carries: fill the code in so the
+  // person only types their name, age and year.
+  useEffect(() => {
+    try {
+      const code = new URLSearchParams(window.location.search).get('invite') || '';
+      if (code.trim()) {
+        setCode(code.trim());
+        setFromLink(true);
+      }
+    } catch {
+      /* no query string */
+    }
+  }, []);
 
   // A phone that signed up before remembers what it was told: show it again
   // instead of asking a returning student to retype everything.
@@ -66,18 +82,26 @@ export default function Login() {
     setBusy(true);
     setError('');
     try {
+      const userId = readProfile()?.userId || makeUserId();
       const res = await fetch('/api/invite', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: value }),
+        body: JSON.stringify({ code: value, userId }),
       });
       const data: any = await res.json().catch(() => ({}));
       if (res.ok && data?.ok) {
         // Kept on this device only, after the server accepted the invite. The
         // school year goes where the app keeps the level, so the curriculum
         // follows it.
-        writeProfile({ name: cleanName, age: ageNumber, levelId, trackId: needsTrack ? trackId : null });
+        writeProfile({ name: cleanName, age: ageNumber, levelId, trackId: needsTrack ? trackId : null, userId });
         applyLevel(levelId, needsTrack ? trackId : null);
+        // Coming from a link, go to a clean URL with a real navigation: the
+        // spent code leaves the address bar, and the fresh page is rendered
+        // with the new session cookie.
+        if (fromLink) {
+          window.location.replace('/');
+          return;
+        }
         router.refresh();
         return;
       }
@@ -101,6 +125,10 @@ export default function Login() {
           </h1>
           <p className="login-tag">مساعدك الدراسي للثانوي والبكالوريا</p>
         </div>
+
+        {fromLink ? (
+          <p className="login-invite-note">وصلتك دعوة من صاحبك. اكتب اسمك وسنك وسنتك الدراسية وهتدخل على طول.</p>
+        ) : null}
 
         <form onSubmit={submit} className="login-form">
           <div className="login-row">

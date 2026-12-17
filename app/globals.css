@@ -2103,3 +2103,184 @@ select.login-select,
 .data-input {
   text-align: start;
 }
+
+/* ==========================================================================
+   v12 — storage line in settings
+   ========================================================================== */
+.storage-bar {
+  height: 7px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.07);
+  overflow: hidden;
+}
+.storage-bar span {
+  display: block;
+  height: 100%;
+  border-radius: 99px;
+  background: var(--grad);
+  transition: width 0.3s var(--ease);
+}
+
+/* A capped answer says so, and offers «كمّل» instead of looking finished. */
+.partial-note {
+  margin: 10px 0 0;
+  font-size: 12px;
+  line-height: 1.7;
+  color: #f0c489;
+  background: rgba(240, 179, 126, 0.1);
+  border: 1px solid rgba(240, 179, 126, 0.26);
+  border-radius: 12px;
+  padding: 8px 11px;
+}
+
+/* ==========================================================================
+   v13 — invite links card
+   ========================================================================== */
+.login-invite-note {
+  margin: 16px 0 0;
+  font-size: 12.5px;
+  line-height: 1.8;
+  color: #cfc6ff;
+  background: rgba(139, 123, 255, 0.12);
+  border: 1px solid rgba(139, 123, 255, 0.32);
+  border-radius: 13px;
+  padding: 10px 12px;
+  text-align: center;
+}
+
+.invites-left {
+  background: rgba(53, 214, 196, 0.14);
+  border-color: rgba(53, 214, 196, 0.4);
+  color: #8ff0e4;
+}
+.invite-list { display: flex; flex-direction: column; gap: 7px; }
+.invite-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 10px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.03);
+  min-height: 44px;
+}
+.invite-row.free { border-color: rgba(53, 214, 196, 0.32); background: rgba(53, 214, 196, 0.06); }
+.invite-row.used { opacity: 0.72; }
+.invite-num {
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--muted);
+  flex: 0 0 auto;
+}
+.invite-row.free .invite-num { background: rgba(53, 214, 196, 0.18); color: #8ff0e4; }
+.invite-code {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  letter-spacing: 0.6px;
+  color: #e8ecff;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.invite-state { font-size: 11px; color: var(--muted-2); flex: 1; text-align: start; }
+.invite-actions { display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+.invite-btn {
+  border: 1px solid var(--line-2);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-2);
+  border-radius: 9px;
+  padding: 5px 9px;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.invite-btn.wa { background: #1faa53; border-color: #1faa53; color: #fff; }
+.invite-btn:active { transform: scale(0.97); }
+.invite-done { margin: 0; font-size: 11.5px; color: #f0b37e; text-align: center; line-height: 1.8; }
+
+/* ==========================================================================
+   Study-model picker
+   ========================================================================== */
+.composer-wrap > .mode-switch { flex-wrap: wrap; row-gap: 6px; }
+.mode-switch .model-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text);
+  font-size: 12px;
+  padding: 5px 11px;
+  border-radius: 99px;
+}
+.mode-switch .model-chip svg { color: #8b7bff; }
+.mode-switch .model-chip-left { color: var(--muted); font-size: 11px; }
+
+.model-option {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  text-align: start;
+  padding: 14px;
+  border-radius: 16px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text);
+  transition: border-color 0.18s, background 0.18s;
+}
+.model-option:hover:not(.locked) { border-color: var(--line-2); background: rgba(255, 255, 255, 0.055); }
+.model-option.on { border-color: rgba(139, 123, 255, 0.6); background: rgba(139, 123, 255, 0.13); }
+.model-option.locked { opacity: 0.55; }
+.model-option-top { display: flex; align-items: center; gap: 8px; }
+.model-option-name { font-weight: 600; font-size: 15px; }
+.model-option-tag {
+  font-size: 10.5px;
+  padding: 2px 7px;
+  border-radius: 99px;
+  background: rgba(139, 123, 255, 0.28);
+  color: #ffffff;
+}
+.model-option-left { margin-inline-start: auto; font-size: 11.5px; color: var(--muted); }
+.model-option-left.gone { color: #ff9d9d; }
+.model-option-hint { font-size: 12.5px; color: var(--muted); line-height: 1.6; }
+.model-bar { display: block; height: 5px; border-radius: 99px; background: rgba(255, 255, 255, 0.08); overflow: hidden; }
+.model-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: 99px;
+  background: linear-gradient(90deg, #8b7bff, #5ad1c4);
+}
+.model-option-share { font-size: 11px; color: var(--muted-2); }
+.model-loading,
+.model-note { margin: 0; font-size: 11.5px; color: var(--muted-2); line-height: 1.7; }
+
+/* The small marker on an answer the free fallback wrote. */
+.fallback-chip {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10.5px;
+  padding: 2px 8px;
+  border-radius: 99px;
+  border: 1px solid rgba(90, 209, 196, 0.45);
+  color: #5ad1c4;
+  background: rgba(90, 209, 196, 0.1);
+}
+.model-fallback-line {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.7;
+  color: #7fd8cc;
+  background: rgba(90, 209, 196, 0.08);
+  border: 1px solid rgba(90, 209, 196, 0.22);
+  border-radius: 12px;
+  padding: 9px 11px;
+}
